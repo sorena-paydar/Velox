@@ -6,6 +6,7 @@
 //! commands from different connections execute in parallel on the runtime's
 //! worker threads.
 
+pub mod hash;
 pub mod keyspace;
 pub mod list;
 pub mod scan;
@@ -112,6 +113,21 @@ pub static COMMANDS: &[Cmd] = &[
     cmd!("LREM", 4, list::lrem, w),
     cmd!("LTRIM", 4, list::ltrim, w),
     cmd!("LINSERT", 5, list::linsert, w),
+    // --- hashes ---
+    cmd!("HSET", -4, hash::hset, w),
+    cmd!("HMSET", -4, hash::hset, w),
+    cmd!("HSETNX", 4, hash::hsetnx, w),
+    cmd!("HGET", 3, hash::hget),
+    cmd!("HMGET", -3, hash::hmget),
+    cmd!("HGETALL", 2, hash::hgetall),
+    cmd!("HDEL", -3, hash::hdel, w),
+    cmd!("HEXISTS", 3, hash::hexists),
+    cmd!("HKEYS", 2, hash::hkeys),
+    cmd!("HVALS", 2, hash::hvals),
+    cmd!("HLEN", 2, hash::hlen),
+    cmd!("HINCRBY", 4, hash::hincrby, w),
+    cmd!("HINCRBYFLOAT", 4, hash::hincrbyfloat, w),
+    cmd!("HSCAN", -3, hash::hscan),
 ];
 
 fn table() -> &'static HashMap<&'static str, &'static Cmd> {
