@@ -1,0 +1,7 @@
+target
+.git
+docs
+tests
+*.rdb
+*.aof
+*.rdb.tmp

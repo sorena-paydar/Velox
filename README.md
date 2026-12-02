@@ -50,6 +50,14 @@ cargo run --release                  # listens on 0.0.0.0:6399
 redis-cli -p 6399 ping               # PONG
 ```
 
+Or on Docker (the intended way to run it on macOS — the target platform is
+Linux servers):
+
+```sh
+docker build -t velox .
+docker run -d --name velox -p 6399:6399 -v velox-data:/data velox
+```
+
 Options:
 
 ```
@@ -73,6 +81,33 @@ cargo clippy      # zero warnings policy
 The integration suite boots real servers on ephemeral ports and covers every
 data type, pipelining, concurrent writers (8 clients × 200 increments against
 a shared counter), SCAN completeness, snapshot restore, and AOF replay.
+
+## Benchmarks
+
+`redis-benchmark` against Velox and Redis 7, both in Linux containers on the
+same 10-CPU Docker VM (Apple M5), persistence disabled on both, load
+generator in the same Docker network. Representative numbers:
+
+| Workload                                | Velox       | Redis 7     |
+| --------------------------------------- | ----------- | ----------- |
+| SET, 50 conns, no pipeline              | ~400k req/s | ~266k req/s |
+| SET/GET, 200 conns, no pipeline (1M req)| ~570k req/s | ~400k req/s |
+| &nbsp;&nbsp;&nbsp;p50 latency           | 0.25 ms     | 0.44 ms     |
+| GET, 50 conns, pipeline 16 (1M req)     | ~4.0M req/s | ~2.0M req/s |
+
+Caveats: a single-host benchmark where the load generator shares CPUs with
+the servers understates a multi-threaded server's headroom; numbers vary by
+hardware. Reproduce with:
+
+```sh
+docker network create bench
+docker run -d --name vx --network bench velox
+docker run -d --name rd --network bench redis:7 redis-server --save '' --appendonly no
+docker run --rm --network bench redis:7 redis-benchmark -h vx -p 6399 \
+  -t set,get -n 1000000 -c 200 --threads 8 -r 100000 -q
+docker run --rm --network bench redis:7 redis-benchmark -h rd -p 6379 \
+  -t set,get -n 1000000 -c 200 --threads 8 -r 100000 -q
+```
 
 ## Design notes
 
