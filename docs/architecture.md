@@ -154,6 +154,9 @@ A truncated final command (crash mid-append) is detected and ignored.
   writes is best-effort — keys present for the whole scan are always
   returned, but the guarantee is only per stable keyspace.
 - Multi-key commands are not cross-shard transactions (see above).
+- Deeply pipelined write bursts contend on shard write-locks: SET tracks
+  Redis through pipeline depth 16 and pulls ahead ~2× at depth 32, where
+  reads lead from depth 16. The write path is the optimization frontier.
 - One logical database; `FLUSHDB` == `FLUSHALL`. No `SELECT`, pub/sub,
   MULTI/EXEC, or replication yet — see the roadmap below.
 

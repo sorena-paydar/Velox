@@ -88,20 +88,23 @@ a shared counter), SCAN completeness, snapshot restore, and AOF replay.
 
 ## Benchmarks
 
-`redis-benchmark` against Velox and Redis 7, both in Linux containers on the
-same 10-CPU Docker VM (Apple M5), persistence disabled on both, load
-generator in the same Docker network. Representative numbers:
+A 42-point sweep with `redis-benchmark` against Redis 7.4.12, both in Linux
+containers on the same 10-CPU Docker VM (Apple M5), persistence disabled on
+both, load generator in the same Docker network. Headlines:
 
-| Workload                                | Velox       | Redis 7     |
-| --------------------------------------- | ----------- | ----------- |
-| SET, 50 conns, no pipeline              | ~400k req/s | ~266k req/s |
-| SET/GET, 200 conns, no pipeline (1M req)| ~570k req/s | ~400k req/s |
-| &nbsp;&nbsp;&nbsp;p50 latency           | 0.25 ms     | 0.44 ms     |
-| GET, 50 conns, pipeline 16 (1M req)     | ~4.0M req/s | ~2.0M req/s |
+| Workload                           | Velox       | Redis 7.4   |
+| ---------------------------------- | ----------- | ----------- |
+| GET, 400–800 conns, no pipeline    | ~661k req/s | ~399k req/s |
+| &nbsp;&nbsp;&nbsp;p50 at 800 conns | 0.56 ms     | 1.65 ms     |
+| GET, pipeline 16                   | ~4.0M req/s | ~2.0M req/s |
+| SET, pipeline 32                   | ~4.0M req/s | ~2.0M req/s |
 
-Caveats: a single-host benchmark where the load generator shares CPUs with
-the servers understates a multi-threaded server's headroom; numbers vary by
-hardware. Reproduce with:
+Redis saturates one core at 50 connections and plateaus; Velox keeps scaling.
+Stated honestly: at light load Redis has tighter p95/p99 tails while Velox
+wins the median and throughput, and deep write pipelines track Redis through
+depth 16 before pulling ahead. Full curves, percentile tables, methodology
+and caveats: [the benchmarks page](https://sorena-paydar.github.io/Velox/#benchmarks).
+Reproduce with:
 
 ```sh
 docker network create bench
