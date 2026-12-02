@@ -1,8 +1,9 @@
 //! Server / connection commands.
 
-use super::Ctx;
+use super::{read_shard, write_shard, Ctx};
 use crate::persist::rdb;
 use crate::resp::{Args, Reply};
+use crate::store::N_SHARDS;
 use std::sync::Arc;
 
 pub fn ping(_ctx: &mut Ctx, args: &Args) -> Reply {
@@ -24,20 +25,47 @@ pub fn command(_ctx: &mut Ctx, _args: &Args) -> Reply {
 }
 
 pub fn dbsize(ctx: &mut Ctx, _args: &Args) -> Reply {
-    Reply::Int(ctx.store.len() as i64)
+    let mut n = 0usize;
+    for i in 0..N_SHARDS {
+        n += read_shard(ctx, i, |shard, now| {
+            shard.map.values().filter(|e| !e.is_expired(now)).count()
+        });
+    }
+    Reply::Int(n as i64)
 }
 
 /// FLUSHALL / FLUSHDB (one database, so they are the same).
 pub fn flushall(ctx: &mut Ctx, _args: &Args) -> Reply {
-    ctx.store.flush();
+    for i in 0..N_SHARDS {
+        write_shard(ctx, i, |shard, _| {
+            shard.map.clear();
+            shard.map.shrink_to_fit();
+        });
+    }
     Reply::OK
 }
 
 pub fn save(ctx: &mut Ctx, _args: &Args) -> Reply {
+    if ctx.world.is_some() {
+        // The snapshot writer takes its own shard locks, which a transaction
+        // already holds — refuse instead of deadlocking.
+        return Reply::err("ERR SAVE is not allowed inside MULTI (use BGSAVE)");
+    }
     match rdb::save(ctx.store, &rdb::rdb_path(ctx.dir)) {
         Ok(()) => Reply::OK,
         Err(e) => Reply::err(format!("ERR save failed: {e}")),
     }
+}
+
+pub fn bgsave(ctx: &mut Ctx, _args: &Args) -> Reply {
+    let store = Arc::clone(ctx.store);
+    let path = rdb::rdb_path(ctx.dir);
+    std::thread::spawn(move || {
+        if let Err(e) = rdb::save(&store, &path) {
+            eprintln!("[velox] background save failed: {e}");
+        }
+    });
+    Reply::Simple("Background saving started")
 }
 
 /// INFO [section] — the fields monitoring tools and clients most often probe.
@@ -49,7 +77,24 @@ pub fn info(ctx: &mut Ctx, _args: &Args) -> Reply {
         .map(|t| t.elapsed().as_secs())
         .unwrap_or(0);
     let clients = crate::server::CONNECTED_CLIENTS.load(std::sync::atomic::Ordering::Relaxed);
-    let (keys, expires) = ctx.store.counts();
+    let (mut keys, mut expires) = (0usize, 0usize);
+    for i in 0..N_SHARDS {
+        let (k, x) = read_shard(ctx, i, |shard, now| {
+            let mut k = 0;
+            let mut x = 0;
+            for e in shard.map.values() {
+                if !e.is_expired(now) {
+                    k += 1;
+                    if e.expire_at().is_some() {
+                        x += 1;
+                    }
+                }
+            }
+            (k, x)
+        });
+        keys += k;
+        expires += x;
+    }
     let body = format!(
         "# Server\r\n\
          velox_version:{}\r\n\
@@ -85,15 +130,4 @@ pub fn config(_ctx: &mut Ctx, args: &Args) -> Reply {
         "SET" => Reply::err("ERR CONFIG SET is not supported"),
         other => Reply::err(format!("ERR Unknown CONFIG subcommand '{other}'")),
     }
-}
-
-pub fn bgsave(ctx: &mut Ctx, _args: &Args) -> Reply {
-    let store = Arc::clone(ctx.store);
-    let path = rdb::rdb_path(ctx.dir);
-    std::thread::spawn(move || {
-        if let Err(e) = rdb::save(&store, &path) {
-            eprintln!("[velox] background save failed: {e}");
-        }
-    });
-    Reply::Simple("Background saving started")
 }

@@ -119,6 +119,7 @@ impl Server {
             store: &self.store,
             dir: &self.cfg.dir,
             prop_override: None,
+            world: None,
         };
         let (reply, spec) = cmd::dispatch(&mut ctx, args);
         if let (Some(tx), Some(spec)) = (&self.aof_tx, spec) {
@@ -134,6 +135,41 @@ impl Server {
         }
         reply
     }
+
+    /// Run a MULTI/EXEC queue atomically: every shard's write lock is held in
+    /// index order for the duration, so no other connection's command can
+    /// interleave. Runtime errors do not abort the rest of the queue (Redis
+    /// semantics); AOF propagation is collected and sent after the locks drop.
+    pub fn exec_transaction(&self, queue: &[Vec<Vec<u8>>]) -> Reply {
+        let mut world = cmd::World::lock(&self.store);
+        let mut replies = Vec::with_capacity(queue.len());
+        let mut pending_aof: Vec<Vec<Vec<u8>>> = Vec::new();
+        for args in queue {
+            let mut ctx = Ctx {
+                store: &self.store,
+                dir: &self.cfg.dir,
+                prop_override: None,
+                world: Some(&mut world),
+            };
+            let (reply, spec) = cmd::dispatch(&mut ctx, args);
+            if let (Some(_), Some(spec)) = (&self.aof_tx, spec) {
+                if spec.write && !reply.is_err() {
+                    match ctx.prop_override.take() {
+                        Some(over) => pending_aof.extend(over),
+                        None => pending_aof.extend(cmd::rewrite_for_aof(spec.name, args)),
+                    }
+                }
+            }
+            replies.push(reply);
+        }
+        drop(world);
+        if let Some(tx) = &self.aof_tx {
+            for c in pending_aof {
+                let _ = tx.send(c);
+            }
+        }
+        Reply::Array(replies)
+    }
 }
 
 async fn handle_connection(server: Arc<Server>, mut socket: TcpStream) -> std::io::Result<()> {
@@ -141,6 +177,9 @@ async fn handle_connection(server: Arc<Server>, mut socket: TcpStream) -> std::i
     socket.set_nodelay(true).ok();
     let mut in_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
     let mut out_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    // MULTI/EXEC state: the queued commands plus a dirty flag set when a
+    // command failed validation at queue time (EXEC must then abort).
+    let mut txn: Option<(Vec<Vec<Vec<u8>>>, bool)> = None;
     let mut read_chunk = [0u8; 16 * 1024];
 
     loop {
@@ -164,7 +203,43 @@ async fn handle_connection(server: Arc<Server>, mut socket: TcpStream) -> std::i
                         socket.write_all(&out_buf).await?;
                         return Ok(());
                     }
-                    let reply = server.execute(&args);
+                    let reply = if args[0].eq_ignore_ascii_case(b"MULTI") {
+                        if txn.is_some() {
+                            Reply::err("ERR MULTI calls can not be nested")
+                        } else {
+                            txn = Some((Vec::new(), false));
+                            Reply::OK
+                        }
+                    } else if args[0].eq_ignore_ascii_case(b"DISCARD") {
+                        if txn.take().is_some() {
+                            Reply::OK
+                        } else {
+                            Reply::err("ERR DISCARD without MULTI")
+                        }
+                    } else if args[0].eq_ignore_ascii_case(b"EXEC") {
+                        match txn.take() {
+                            None => Reply::err("ERR EXEC without MULTI"),
+                            Some((_, true)) => Reply::err(
+                                "EXECABORT Transaction discarded because of previous errors.",
+                            ),
+                            Some((queue, false)) => server.exec_transaction(&queue),
+                        }
+                    } else if let Some((queue, dirty)) = &mut txn {
+                        // Queue-time validation: unknown commands and arity
+                        // errors reply immediately and poison the transaction.
+                        match cmd::check(&args) {
+                            Ok(_) => {
+                                queue.push(args);
+                                Reply::Simple("QUEUED")
+                            }
+                            Err(e) => {
+                                *dirty = true;
+                                e
+                            }
+                        }
+                    } else {
+                        server.execute(&args)
+                    };
                     reply.encode(&mut out_buf);
                 }
                 Ok(None) => break,

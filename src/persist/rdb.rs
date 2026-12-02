@@ -41,30 +41,39 @@ fn write_blob(w: &mut impl Write, b: &[u8]) -> io::Result<()> {
     w.write_all(b)
 }
 
+fn type_tag(v: &Value) -> u8 {
+    match v {
+        Value::Str(_) => T_STR,
+        Value::List(_) => T_LIST,
+        Value::Hash(_) => T_HASH,
+        Value::Set(_) => T_SET,
+        Value::ZSet(_) => T_ZSET,
+    }
+}
+
 fn write_entry(w: &mut impl Write, key: &[u8], e: &Entry) -> io::Result<()> {
-    let (tag, _) = type_tag(&e.val);
-    w.write_all(&[tag])?;
+    w.write_all(&[type_tag(&e.val)])?;
     write_blob(w, key)?;
-    let at: i64 = e.expire_at.map(|v| v as i64).unwrap_or(-1);
+    let at: i64 = e.expire_at().map(|v| v as i64).unwrap_or(-1);
     w.write_all(&at.to_le_bytes())?;
     match &e.val {
         Value::Str(s) => write_blob(w, s)?,
         Value::List(l) => {
             w.write_all(&(l.len() as u32).to_le_bytes())?;
-            for v in l {
+            for v in l.iter() {
                 write_blob(w, v)?;
             }
         }
         Value::Hash(m) => {
             w.write_all(&(m.len() as u32).to_le_bytes())?;
-            for (f, v) in m {
+            for (f, v) in m.iter() {
                 write_blob(w, f)?;
                 write_blob(w, v)?;
             }
         }
         Value::Set(s) => {
             w.write_all(&(s.len() as u32).to_le_bytes())?;
-            for m in s {
+            for m in s.iter() {
                 write_blob(w, m)?;
             }
         }
@@ -77,16 +86,6 @@ fn write_entry(w: &mut impl Write, key: &[u8], e: &Entry) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-fn type_tag(v: &Value) -> (u8, &'static str) {
-    match v {
-        Value::Str(_) => (T_STR, "string"),
-        Value::List(_) => (T_LIST, "list"),
-        Value::Hash(_) => (T_HASH, "hash"),
-        Value::Set(_) => (T_SET, "set"),
-        Value::ZSet(_) => (T_ZSET, "zset"),
-    }
 }
 
 pub fn save(store: &Store, path: &Path) -> io::Result<()> {
@@ -161,14 +160,14 @@ pub fn load(store: &Store, path: &Path) -> io::Result<usize> {
         let key = read_blob(&mut r)?;
         let at = i64::from_le_bytes(read_exact::<8>(&mut r)?);
         let val = match tag {
-            T_STR => Value::Str(read_blob(&mut r)?),
+            T_STR => Value::Str(read_blob(&mut r)?.into()),
             T_LIST => {
                 let n = read_count(&mut r)?;
                 let mut l = VecDeque::with_capacity(n.min(1 << 20));
                 for _ in 0..n {
-                    l.push_back(read_blob(&mut r)?);
+                    l.push_back(read_blob(&mut r)?.into());
                 }
-                Value::List(l)
+                Value::List(Box::new(l))
             }
             T_HASH => {
                 let n = read_count(&mut r)?;
@@ -176,17 +175,17 @@ pub fn load(store: &Store, path: &Path) -> io::Result<usize> {
                 for _ in 0..n {
                     let f = read_blob(&mut r)?;
                     let v = read_blob(&mut r)?;
-                    m.insert(f, v);
+                    m.insert(f.into(), v.into());
                 }
-                Value::Hash(m)
+                Value::Hash(Box::new(m))
             }
             T_SET => {
                 let n = read_count(&mut r)?;
                 let mut s = HashSet::with_capacity(n.min(1 << 20));
                 for _ in 0..n {
-                    s.insert(read_blob(&mut r)?);
+                    s.insert(read_blob(&mut r)?.into());
                 }
-                Value::Set(s)
+                Value::Set(Box::new(s))
             }
             T_ZSET => {
                 let n = read_count(&mut r)?;
@@ -194,9 +193,9 @@ pub fn load(store: &Store, path: &Path) -> io::Result<usize> {
                 for _ in 0..n {
                     let score = f64::from_le_bytes(read_exact::<8>(&mut r)?);
                     let member = read_blob(&mut r)?;
-                    z.insert(member, score);
+                    z.insert(member.into(), score);
                 }
-                Value::ZSet(z)
+                Value::ZSet(Box::new(z))
             }
             _ => return Err(bad("unknown type tag")),
         };
@@ -208,7 +207,7 @@ pub fn load(store: &Store, path: &Path) -> io::Result<usize> {
             .shard_for(&key)
             .write()
             .map
-            .insert(key, Entry { val, expire_at });
+            .insert(key.into(), Entry::with_expire(val, expire_at));
         loaded += 1;
     }
     Ok(loaded)
@@ -217,6 +216,7 @@ pub fn load(store: &Store, path: &Path) -> io::Result<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::value::blob;
 
     #[test]
     fn roundtrip() {
@@ -226,20 +226,17 @@ mod tests {
 
         let store = Store::new();
         store.shard_for(b"s").write().map.insert(
-            b"s".to_vec(),
-            Entry {
-                val: Value::Str(b"hello".to_vec()),
-                expire_at: Some(now_ms() + 60_000),
-            },
+            blob(b"s"),
+            Entry::with_expire(Value::Str(blob(b"hello")), Some(now_ms() + 60_000)),
         );
         let mut z = ZSet::default();
-        z.insert(b"a".to_vec(), 1.5);
-        z.insert(b"b".to_vec(), -2.0);
+        z.insert(blob(b"a"), 1.5);
+        z.insert(blob(b"b"), -2.0);
         store
             .shard_for(b"z")
             .write()
             .map
-            .insert(b"z".to_vec(), Entry::new(Value::ZSet(z)));
+            .insert(blob(b"z"), Entry::new(Value::ZSet(Box::new(z))));
 
         save(&store, &path).unwrap();
         let restored = Store::new();

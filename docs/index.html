@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="Velox: a multi-threaded, Redis-compatible key-value store written in Rust. 103 commands, benchmarked against Redis 7.4 up to 10,000 connections.">
+<meta name="description" content="Velox: a multi-threaded, Redis-compatible key-value store written in Rust. 106 commands with transactions, benchmarked against Redis 7.4 up to 10,000 connections.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%230d1219'/><text x='50' y='76' font-size='78' font-family='monospace' font-weight='bold' text-anchor='middle' fill='%23e06a33'>V</text></svg>">
 <title>Velox</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;700;900&family=JetBrains+Mono:wght@400;600&display=swap">
@@ -258,7 +258,7 @@
     <div class="stats" role="list" aria-label="Headline numbers">
       <div class="stat" role="listitem"><div class="n">2.3×</div><div class="l">sustained throughput vs Redis 7 (60 s mixed)</div></div>
       <div class="stat" role="listitem"><div class="n">4.0<small>M</small></div><div class="l">GET/s at pipeline depth 16</div></div>
-      <div class="stat" role="listitem"><div class="n">101</div><div class="l">Redis commands implemented</div></div>
+      <div class="stat" role="listitem"><div class="n">106</div><div class="l">Redis commands implemented</div></div>
       <div class="stat" role="listitem"><div class="n">0</div><div class="l">unsafe blocks in the tree</div></div>
     </div>
     <div class="install-col">
@@ -312,7 +312,7 @@ PONG</div>
 
   <div class="home-section">
     <p class="kicker">compatibility</p>
-    <h2>101 commands, RESP2 on the wire</h2>
+    <h2>106 commands, RESP2 on the wire</h2>
     <p class="lede">redis-cli, redis-py, ioredis, redis-benchmark — anything that speaks RESP2
       connects unchanged. <a href="#docs-commands">Browse the command reference →</a></p>
     <div class="fams">
@@ -322,7 +322,7 @@ PONG</div>
       <span class="fam"><b>sets</b> 17</span>
       <span class="fam"><b>sorted sets</b> 14</span>
       <span class="fam"><b>keys &amp; expiry</b> 13</span>
-      <span class="fam"><b>server</b> 10</span>
+      <span class="fam"><b>server</b> 15</span>
     </div>
   </div>
 </section>
@@ -460,7 +460,10 @@ let ttl: i64 = con.ttl("session:9f2")?;</div>
             <li>Wire protocol is <b>RESP2</b>; keep clients on protocol 2 (no <code>HELLO 3</code>).</li>
             <li>Inline (telnet-style) commands work: <code>printf 'PING\r\n' | nc localhost 6399</code>.</li>
             <li>One logical database — <code>SELECT</code> doesn’t exist; <code>FLUSHDB</code> equals <code>FLUSHALL</code>.</li>
-            <li>No <code>MULTI</code>/<code>EXEC</code>, pub/sub, or replication yet — see the
+            <li><code>MULTI</code>/<code>EXEC</code>/<code>DISCARD</code> work with Redis
+              semantics (EXECABORT on queue-time errors, runtime errors don’t abort);
+              <code>WATCH</code> is not implemented yet.</li>
+            <li>No pub/sub or replication yet — see the
               <a href="#docs-architecture">roadmap</a>.</li>
           </ul>
         </div>
@@ -504,7 +507,7 @@ let ttl: i64 = con.ttl("session:9f2")?;</div>
       <article data-doc-panel="docs-commands" hidden>
         <p class="kicker">docs</p>
         <h2>Command reference</h2>
-        <p class="lede">All 101 commands, exactly as dispatched by the server. <b>W</b> marks
+        <p class="lede">All 106 commands the server answers, transactions included. <b>W</b> marks
           write commands (they appear in the AOF). Arity and option syntax follow Redis.</p>
         <div class="cmd-tools">
           <input type="search" id="cmd-q" placeholder="filter — try ZRANGE, expire, counter…" aria-label="Filter commands">
@@ -802,19 +805,20 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
           <div class="track"><div class="fill r" style="width: 48%"></div></div><span class="val">266k req/s</span>
         </div>
         <p class="cond" style="margin: 8px 0 0">resident memory — lower is better</p>
-        <div class="bar-row" title="Velox: 839 MiB for 3.17M keys (~265 B/key)">
+        <div class="bar-row" title="Velox: 545 MiB for 3.2M keys (~170 B/key)">
           <span class="who">VELOX</span>
-          <div class="track"><div class="fill v" style="width: 80%"></div></div><span class="val">839 MiB</span>
+          <div class="track"><div class="fill v" style="width: 80%"></div></div><span class="val">545 MiB</span>
         </div>
-        <div class="bar-row" title="Redis 7.4: 478 MiB for 3.16M keys (~151 B/key)">
+        <div class="bar-row" title="Redis 7.4: 481 MiB for 3.16M keys (~151 B/key)">
           <span class="who">REDIS</span>
-          <div class="track"><div class="fill r" style="width: 46%"></div></div><span class="val">478 MiB</span>
+          <div class="track"><div class="fill r" style="width: 71%"></div></div><span class="val">481 MiB</span>
         </div>
       </div>
       <p class="note">Throughput holds up when the dataset outgrows CPU caches: 1.67× on reads
-        across millions of keys. Memory is where Redis wins today: ~151 bytes/key to Velox's
-        ~265 — decades of allocator tuning Velox hasn't done yet. If your dataset is huge and
-        memory-bound, weigh this.</p>
+        across millions of keys. Memory is the one place Redis still wins: ~151 bytes/key to
+        Velox's ~170 (a 13% premium — down from 75% before Velox's memory-layout pass: boxed
+        enum variants, capacity-free byte storage, sentinel expiry). Preloading 5M keys also
+        ran 33% faster on Velox (465k vs 351k SET/s).</p>
     </div>
 
     <div class="bench">
@@ -945,6 +949,11 @@ const CMDS = [
   ["BGSAVE","BGSAVE","server",0,"Snapshot on a background thread."],
   ["QUIT","QUIT","server",0,"Replies OK and closes the connection."],
   ["TYPE","TYPE key","server",0,"Type of the value: string, list, hash, set, zset, or none."],
+  ["INFO","INFO [section]","server",0,"Server, clients and keyspace stats; monitoring tools probe this."],
+  ["CONFIG","CONFIG GET pattern","server",0,"Compatibility stub: GET answers empty, SET is refused."],
+  ["MULTI","MULTI","server",0,"Starts a transaction; following commands queue with QUEUED."],
+  ["EXEC","EXEC","server",1,"Runs the queued commands atomically; whole-keyspace lock for the duration."],
+  ["DISCARD","DISCARD","server",0,"Drops the queued transaction."],
   // keyspace
   ["DEL","DEL key [key …]","keys",1,"Removes keys; returns how many existed."],
   ["EXISTS","EXISTS key [key …]","keys",0,"Counts how many of the named keys exist."],

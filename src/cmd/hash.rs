@@ -3,9 +3,34 @@
 use super::scan::{glob_match, parse_scan_opts, scan_collection};
 use super::{read_key, write_key, Ctx};
 use crate::resp::{fmt_f64, parse_f64, parse_i64, Args, Reply};
-use crate::store::value::Value;
+use crate::store::value::{blob, Blob, Value};
 use crate::store::Entry;
 use std::collections::HashMap;
+
+type Map = HashMap<Blob, Blob>;
+
+fn entry_map<'s>(
+    shard: &'s mut crate::store::Shard,
+    key: &[u8],
+    now: u64,
+) -> Result<&'s mut Map, Reply> {
+    match shard.get_mut(key, now) {
+        Some(e) => {
+            if !matches!(e.val, Value::Hash(_)) {
+                return Err(Reply::wrong_type());
+            }
+        }
+        None => {
+            shard
+                .map
+                .insert(blob(key), Entry::new(Value::Hash(Box::default())));
+        }
+    }
+    match &mut shard.map.get_mut(key).unwrap().val {
+        Value::Hash(m) => Ok(m),
+        _ => unreachable!(),
+    }
+}
 
 /// HSET / HMSET
 pub fn hset(ctx: &mut Ctx, args: &Args) -> Reply {
@@ -13,25 +38,14 @@ pub fn hset(ctx: &mut Ctx, args: &Args) -> Reply {
     if !args.len().is_multiple_of(2) {
         return Reply::wrong_args(if is_hmset { "HMSET" } else { "HSET" });
     }
-    write_key(ctx.store, &args[1], |shard, now| {
-        let map = match shard.get_mut(&args[1], now) {
-            Some(e) => match &mut e.val {
-                Value::Hash(m) => m,
-                _ => return Reply::wrong_type(),
-            },
-            None => {
-                shard
-                    .map
-                    .insert(args[1].clone(), Entry::new(Value::Hash(HashMap::new())));
-                match &mut shard.map.get_mut(&args[1]).unwrap().val {
-                    Value::Hash(m) => m,
-                    _ => unreachable!(),
-                }
-            }
+    write_key(ctx, &args[1], |shard, now| {
+        let map = match entry_map(shard, &args[1], now) {
+            Ok(m) => m,
+            Err(r) => return r,
         };
         let mut added = 0;
         for pair in args[2..].chunks(2) {
-            if map.insert(pair[0].clone(), pair[1].clone()).is_none() {
+            if map.insert(blob(&pair[0]), blob(&pair[1])).is_none() {
                 added += 1;
             }
         }
@@ -44,38 +58,22 @@ pub fn hset(ctx: &mut Ctx, args: &Args) -> Reply {
 }
 
 pub fn hsetnx(ctx: &mut Ctx, args: &Args) -> Reply {
-    write_key(ctx.store, &args[1], |shard, now| {
-        let map = match shard.get_mut(&args[1], now) {
-            Some(e) => match &mut e.val {
-                Value::Hash(m) => m,
-                _ => return Reply::wrong_type(),
-            },
-            None => {
-                shard
-                    .map
-                    .insert(args[1].clone(), Entry::new(Value::Hash(HashMap::new())));
-                match &mut shard.map.get_mut(&args[1]).unwrap().val {
-                    Value::Hash(m) => m,
-                    _ => unreachable!(),
-                }
-            }
+    write_key(ctx, &args[1], |shard, now| {
+        let map = match entry_map(shard, &args[1], now) {
+            Ok(m) => m,
+            Err(r) => return r,
         };
-        if map.contains_key(&args[2]) {
+        if map.contains_key(args[2].as_slice()) {
             Reply::Int(0)
         } else {
-            map.insert(args[2].clone(), args[3].clone());
+            map.insert(blob(&args[2]), blob(&args[3]));
             Reply::Int(1)
         }
     })
 }
 
-fn with_hash<T>(
-    ctx: &Ctx,
-    key: &[u8],
-    missing: T,
-    f: impl FnOnce(&HashMap<Vec<u8>, Vec<u8>>) -> T,
-) -> Result<T, Reply> {
-    read_key(ctx.store, key, |shard, now| match shard.get(key, now) {
+fn with_hash<T>(ctx: &Ctx, key: &[u8], missing: T, f: impl FnOnce(&Map) -> T) -> Result<T, Reply> {
+    read_key(ctx, key, |shard, now| match shard.get(key, now) {
         None => Ok(missing),
         Some(e) => match &e.val {
             Value::Hash(m) => Ok(f(m)),
@@ -86,8 +84,8 @@ fn with_hash<T>(
 
 pub fn hget(ctx: &mut Ctx, args: &Args) -> Reply {
     match with_hash(ctx, &args[1], Reply::Nil, |m| {
-        m.get(&args[2])
-            .map(|v| Reply::Bulk(v.clone()))
+        m.get(args[2].as_slice())
+            .map(|v| Reply::Bulk(v.to_vec()))
             .unwrap_or(Reply::Nil)
     }) {
         Ok(r) | Err(r) => r,
@@ -101,8 +99,8 @@ pub fn hmget(ctx: &mut Ctx, args: &Args) -> Reply {
             args[2..]
                 .iter()
                 .map(|f| {
-                    m.get(f)
-                        .map(|v| Reply::Bulk(v.clone()))
+                    m.get(f.as_slice())
+                        .map(|v| Reply::Bulk(v.to_vec()))
                         .unwrap_or(Reply::Nil)
                 })
                 .collect(),
@@ -116,8 +114,8 @@ pub fn hgetall(ctx: &mut Ctx, args: &Args) -> Reply {
     match with_hash(ctx, &args[1], Reply::Array(vec![]), |m| {
         let mut out = Vec::with_capacity(m.len() * 2);
         for (f, v) in m {
-            out.push(Reply::Bulk(f.clone()));
-            out.push(Reply::Bulk(v.clone()));
+            out.push(Reply::Bulk(f.to_vec()));
+            out.push(Reply::Bulk(v.to_vec()));
         }
         Reply::Array(out)
     }) {
@@ -126,7 +124,7 @@ pub fn hgetall(ctx: &mut Ctx, args: &Args) -> Reply {
 }
 
 pub fn hdel(ctx: &mut Ctx, args: &Args) -> Reply {
-    write_key(ctx.store, &args[1], |shard, now| {
+    write_key(ctx, &args[1], |shard, now| {
         let Some(e) = shard.get_mut(&args[1], now) else {
             return Reply::Int(0);
         };
@@ -135,12 +133,12 @@ pub fn hdel(ctx: &mut Ctx, args: &Args) -> Reply {
         };
         let mut removed = 0;
         for f in &args[2..] {
-            if map.remove(f).is_some() {
+            if map.remove(f.as_slice()).is_some() {
                 removed += 1;
             }
         }
         if map.is_empty() {
-            shard.map.remove(&args[1]);
+            shard.map.remove(args[1].as_slice());
         }
         Reply::Int(removed)
     })
@@ -148,7 +146,7 @@ pub fn hdel(ctx: &mut Ctx, args: &Args) -> Reply {
 
 pub fn hexists(ctx: &mut Ctx, args: &Args) -> Reply {
     match with_hash(ctx, &args[1], Reply::Int(0), |m| {
-        Reply::Int(m.contains_key(&args[2]) as i64)
+        Reply::Int(m.contains_key(args[2].as_slice()) as i64)
     }) {
         Ok(r) | Err(r) => r,
     }
@@ -156,7 +154,7 @@ pub fn hexists(ctx: &mut Ctx, args: &Args) -> Reply {
 
 pub fn hkeys(ctx: &mut Ctx, args: &Args) -> Reply {
     match with_hash(ctx, &args[1], Reply::Array(vec![]), |m| {
-        Reply::Array(m.keys().map(|f| Reply::Bulk(f.clone())).collect())
+        Reply::Array(m.keys().map(|f| Reply::Bulk(f.to_vec())).collect())
     }) {
         Ok(r) | Err(r) => r,
     }
@@ -164,7 +162,7 @@ pub fn hkeys(ctx: &mut Ctx, args: &Args) -> Reply {
 
 pub fn hvals(ctx: &mut Ctx, args: &Args) -> Reply {
     match with_hash(ctx, &args[1], Reply::Array(vec![]), |m| {
-        Reply::Array(m.values().map(|v| Reply::Bulk(v.clone())).collect())
+        Reply::Array(m.values().map(|v| Reply::Bulk(v.to_vec())).collect())
     }) {
         Ok(r) | Err(r) => r,
     }
@@ -180,23 +178,12 @@ pub fn hincrby(ctx: &mut Ctx, args: &Args) -> Reply {
     let Some(step) = parse_i64(&args[3]) else {
         return Reply::not_int();
     };
-    write_key(ctx.store, &args[1], |shard, now| {
-        let map = match shard.get_mut(&args[1], now) {
-            Some(e) => match &mut e.val {
-                Value::Hash(m) => m,
-                _ => return Reply::wrong_type(),
-            },
-            None => {
-                shard
-                    .map
-                    .insert(args[1].clone(), Entry::new(Value::Hash(HashMap::new())));
-                match &mut shard.map.get_mut(&args[1]).unwrap().val {
-                    Value::Hash(m) => m,
-                    _ => unreachable!(),
-                }
-            }
+    write_key(ctx, &args[1], |shard, now| {
+        let map = match entry_map(shard, &args[1], now) {
+            Ok(m) => m,
+            Err(r) => return r,
         };
-        let cur = match map.get(&args[2]) {
+        let cur = match map.get(args[2].as_slice()) {
             Some(v) => match parse_i64(v) {
                 Some(n) => n,
                 None => return Reply::err("ERR hash value is not an integer"),
@@ -206,7 +193,7 @@ pub fn hincrby(ctx: &mut Ctx, args: &Args) -> Reply {
         let Some(next) = cur.checked_add(step) else {
             return Reply::err("ERR increment or decrement would overflow");
         };
-        map.insert(args[2].clone(), next.to_string().into_bytes());
+        map.insert(blob(&args[2]), next.to_string().into_bytes().into());
         Reply::Int(next)
     })
 }
@@ -215,23 +202,12 @@ pub fn hincrbyfloat(ctx: &mut Ctx, args: &Args) -> Reply {
     let Some(step) = parse_f64(&args[3]) else {
         return Reply::not_float();
     };
-    write_key(ctx.store, &args[1], |shard, now| {
-        let map = match shard.get_mut(&args[1], now) {
-            Some(e) => match &mut e.val {
-                Value::Hash(m) => m,
-                _ => return Reply::wrong_type(),
-            },
-            None => {
-                shard
-                    .map
-                    .insert(args[1].clone(), Entry::new(Value::Hash(HashMap::new())));
-                match &mut shard.map.get_mut(&args[1]).unwrap().val {
-                    Value::Hash(m) => m,
-                    _ => unreachable!(),
-                }
-            }
+    write_key(ctx, &args[1], |shard, now| {
+        let map = match entry_map(shard, &args[1], now) {
+            Ok(m) => m,
+            Err(r) => return r,
         };
-        let cur = match map.get(&args[2]) {
+        let cur = match map.get(args[2].as_slice()) {
             Some(v) => match parse_f64(v) {
                 Some(n) => n,
                 None => return Reply::err("ERR hash value is not a float"),
@@ -243,7 +219,7 @@ pub fn hincrbyfloat(ctx: &mut Ctx, args: &Args) -> Reply {
             return Reply::err("ERR increment would produce NaN or Infinity");
         }
         let encoded = fmt_f64(next).into_bytes();
-        map.insert(args[2].clone(), encoded.clone());
+        map.insert(blob(&args[2]), encoded.clone().into());
         Reply::Bulk(encoded)
     })
 }
@@ -253,21 +229,19 @@ pub fn hscan(ctx: &mut Ctx, args: &Args) -> Reply {
         Ok(o) => o,
         Err(r) => return r,
     };
-    read_key(ctx.store, &args[1], |shard, now| {
-        match shard.get(&args[1], now) {
-            None => Reply::Array(vec![Reply::Bulk(b"0".to_vec()), Reply::Array(vec![])]),
-            Some(e) => match &e.val {
-                Value::Hash(m) => scan_collection(
-                    m.iter(),
-                    &opts,
-                    |(f, _)| opts.pattern.as_deref().is_none_or(|p| glob_match(p, f)),
-                    |(f, v), out| {
-                        out.push(Reply::Bulk(f.to_vec()));
-                        out.push(Reply::Bulk(v.to_vec()));
-                    },
-                ),
-                _ => Reply::wrong_type(),
-            },
-        }
+    read_key(ctx, &args[1], |shard, now| match shard.get(&args[1], now) {
+        None => Reply::Array(vec![Reply::Bulk(b"0".to_vec()), Reply::Array(vec![])]),
+        Some(e) => match &e.val {
+            Value::Hash(m) => scan_collection(
+                m.iter(),
+                &opts,
+                |(f, _)| opts.pattern.as_deref().is_none_or(|p| glob_match(p, f)),
+                |(f, v), out| {
+                    out.push(Reply::Bulk(f.to_vec()));
+                    out.push(Reply::Bulk(v.to_vec()));
+                },
+            ),
+            _ => Reply::wrong_type(),
+        },
     })
 }

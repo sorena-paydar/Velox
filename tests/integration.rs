@@ -497,3 +497,118 @@ async fn introspection_commands() {
         other => panic!("CONFIG SET should be refused, got {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transactions() {
+    let addr = boot_default("txn").await;
+    let mut c = Client::connect(addr).await;
+
+    // Happy path: queue, exec, observe results in order.
+    assert_eq!(c.cmd(&["MULTI"]).await, Resp::Simple("OK".into()));
+    assert_eq!(
+        c.cmd(&["SET", "t", "1"]).await,
+        Resp::Simple("QUEUED".into())
+    );
+    assert_eq!(c.cmd(&["INCR", "t"]).await, Resp::Simple("QUEUED".into()));
+    assert_eq!(
+        c.cmd(&["SMOVE", "nosuch", "other", "m"]).await,
+        Resp::Simple("QUEUED".into())
+    );
+    assert_eq!(
+        c.cmd(&["EXEC"]).await,
+        Resp::Array(vec![Resp::Simple("OK".into()), Resp::Int(2), Resp::Int(0)])
+    );
+    assert_eq!(c.cmd(&["GET", "t"]).await, Resp::bulk("2"));
+
+    // Control-flow errors.
+    match c.cmd(&["EXEC"]).await {
+        Resp::Err(e) => assert!(e.contains("EXEC without MULTI")),
+        other => panic!("expected error, got {other:?}"),
+    }
+    match c.cmd(&["DISCARD"]).await {
+        Resp::Err(e) => assert!(e.contains("DISCARD without MULTI")),
+        other => panic!("expected error, got {other:?}"),
+    }
+    c.cmd(&["MULTI"]).await;
+    match c.cmd(&["MULTI"]).await {
+        Resp::Err(e) => assert!(e.contains("nested")),
+        other => panic!("expected nested error, got {other:?}"),
+    }
+    assert_eq!(c.cmd(&["DISCARD"]).await, Resp::Simple("OK".into()));
+
+    // DISCARD drops the queue.
+    c.cmd(&["MULTI"]).await;
+    c.cmd(&["SET", "dropped", "x"]).await;
+    c.cmd(&["DISCARD"]).await;
+    assert_eq!(c.cmd(&["EXISTS", "dropped"]).await, Resp::Int(0));
+
+    // Queue-time validation poisons the transaction (EXECABORT).
+    c.cmd(&["MULTI"]).await;
+    match c.cmd(&["NOSUCHCMD", "a"]).await {
+        Resp::Err(e) => assert!(e.contains("unknown command")),
+        other => panic!("expected unknown command, got {other:?}"),
+    }
+    assert_eq!(
+        c.cmd(&["SET", "poisoned", "x"]).await,
+        Resp::Simple("QUEUED".into())
+    );
+    match c.cmd(&["EXEC"]).await {
+        Resp::Err(e) => assert!(e.starts_with("EXECABORT")),
+        other => panic!("expected EXECABORT, got {other:?}"),
+    }
+    assert_eq!(c.cmd(&["EXISTS", "poisoned"]).await, Resp::Int(0));
+
+    // Runtime errors don't abort the rest of the queue.
+    c.cmd(&["SET", "s", "notanumber"]).await;
+    c.cmd(&["MULTI"]).await;
+    c.cmd(&["INCR", "s"]).await;
+    c.cmd(&["SET", "after", "ok"]).await;
+    match c.cmd(&["EXEC"]).await {
+        Resp::Array(items) => {
+            assert!(
+                matches!(items[0], Resp::Err(_)),
+                "INCR on a string must error"
+            );
+            assert_eq!(items[1], Resp::Simple("OK".into()));
+        }
+        other => panic!("expected array, got {other:?}"),
+    }
+    assert_eq!(c.cmd(&["GET", "after"]).await, Resp::bulk("ok"));
+
+    // Empty transaction.
+    c.cmd(&["MULTI"]).await;
+    assert_eq!(c.cmd(&["EXEC"]).await, Resp::Array(vec![]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn transactions_are_atomic_under_concurrency() {
+    let addr = boot_default("txn-atomic").await;
+    let mut setup = Client::connect(addr).await;
+    setup.cmd(&["SET", "pair", "0"]).await;
+
+    // Writer: 200 transactions, each incrementing twice. Readers must never
+    // observe an odd value — that would mean another command interleaved.
+    let writer = tokio::spawn(async move {
+        let mut c = Client::connect(addr).await;
+        for _ in 0..200 {
+            c.cmd(&["MULTI"]).await;
+            c.cmd(&["INCR", "pair"]).await;
+            c.cmd(&["INCR", "pair"]).await;
+            c.cmd(&["EXEC"]).await;
+        }
+    });
+    let reader = tokio::spawn(async move {
+        let mut c = Client::connect(addr).await;
+        for _ in 0..500 {
+            if let Resp::Bulk(b) = c.cmd(&["GET", "pair"]).await {
+                let v: i64 = String::from_utf8(b).unwrap().parse().unwrap();
+                assert_eq!(v % 2, 0, "observed odd value {v}: EXEC was not atomic");
+            }
+        }
+    });
+    writer.await.unwrap();
+    reader.await.unwrap();
+
+    let mut c = Client::connect(addr).await;
+    assert_eq!(c.cmd(&["GET", "pair"]).await, Resp::bulk("400"));
+}

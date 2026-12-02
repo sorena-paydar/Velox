@@ -31,7 +31,7 @@ in parallel on one worker thread per core.
 
 ## Features
 
-- **~100 Redis commands** across strings, lists, hashes, sets, sorted sets,
+- **106 Redis commands** across strings, lists, hashes, sets, sorted sets,
   key expiry, and scanning (`SCAN`/`SSCAN`/`HSCAN`/`ZSCAN`, `KEYS`,
   glob `MATCH` patterns).
 - **True multi-core execution** — commands from different connections run in
@@ -45,6 +45,9 @@ in parallel on one worker thread per core.
   fsync and deterministic replay (relative TTLs are rewritten to absolute
   `PEXPIREAT`s; `SPOP` is propagated as the `SREM` of what it actually
   popped).
+- **Transactions** — `MULTI`/`EXEC`/`DISCARD` with Redis semantics;
+  EXEC is atomic across the whole keyspace at zero cost to
+  non-transactional commands.
 - **Full pipelining** and inline (telnet-style) commands.
 
 ## Quick start
@@ -100,7 +103,7 @@ both, load generator in the same Docker network. Headlines:
 | GET, peak (1,000 conns)                   | 723k req/s  | 420k req/s  |
 | GET across a 3.2M-key dataset             | 444k req/s  | 266k req/s  |
 | GET, pipeline 16                          | ~4.0M req/s | ~2.0M req/s |
-| Memory for 3.2M keys (Redis wins)         | 839 MiB     | 478 MiB     |
+| Memory for 3.2M keys (Redis wins)         | 545 MiB     | 481 MiB     |
 
 Redis saturates one core at 50 connections and plateaus; Velox keeps scaling.
 Stated honestly: at light load Redis has tighter p95/p99 tails while Velox

@@ -1,14 +1,14 @@
 //! Generic keyspace commands: DEL, EXISTS, TYPE, KEYS, SCAN, and expiry.
 
 use super::scan::{glob_match, parse_scan_opts};
-use super::{read_key, write_key, Ctx};
+use super::{read_key, read_shard, write_key, Ctx};
 use crate::resp::{parse_i64, Args, Reply};
 use crate::store::{now_ms, N_SHARDS};
 
 pub fn del(ctx: &mut Ctx, args: &Args) -> Reply {
     let mut n = 0;
     for key in &args[1..] {
-        if write_key(ctx.store, key, |shard, now| shard.remove(key, now)) {
+        if write_key(ctx, key, |shard, now| shard.remove(key, now)) {
             n += 1;
         }
     }
@@ -18,7 +18,7 @@ pub fn del(ctx: &mut Ctx, args: &Args) -> Reply {
 pub fn exists(ctx: &mut Ctx, args: &Args) -> Reply {
     let mut n = 0;
     for key in &args[1..] {
-        if read_key(ctx.store, key, |shard, now| shard.get(key, now).is_some()) {
+        if read_key(ctx, key, |shard, now| shard.get(key, now).is_some()) {
             n += 1;
         }
     }
@@ -26,25 +26,23 @@ pub fn exists(ctx: &mut Ctx, args: &Args) -> Reply {
 }
 
 pub fn type_cmd(ctx: &mut Ctx, args: &Args) -> Reply {
-    read_key(ctx.store, &args[1], |shard, now| {
-        match shard.get(&args[1], now) {
-            Some(e) => Reply::Simple(e.val.type_name()),
-            None => Reply::Simple("none"),
-        }
+    read_key(ctx, &args[1], |shard, now| match shard.get(&args[1], now) {
+        Some(e) => Reply::Simple(e.val.type_name()),
+        None => Reply::Simple("none"),
     })
 }
 
 pub fn keys(ctx: &mut Ctx, args: &Args) -> Reply {
     let pattern = &args[1];
-    let now = now_ms();
     let mut out = Vec::new();
-    for i in 0..ctx.store.shard_count() {
-        let shard = ctx.store.shard_at(i).read();
-        for (key, e) in shard.map.iter() {
-            if !e.is_expired(now) && glob_match(pattern, key) {
-                out.push(Reply::Bulk(key.clone()));
+    for i in 0..N_SHARDS {
+        read_shard(ctx, i, |shard, now| {
+            for (key, e) in shard.map.iter() {
+                if !e.is_expired(now) && glob_match(pattern, key) {
+                    out.push(Reply::Bulk(key.to_vec()));
+                }
             }
-        }
+        });
     }
     Reply::Array(out)
 }
@@ -57,32 +55,33 @@ pub fn scan(ctx: &mut Ctx, args: &Args) -> Reply {
     };
     let mut shard_idx = (opts.cursor & 0xFF) as usize;
     let mut offset = (opts.cursor >> 8) as usize;
-    let now = now_ms();
     let mut out = Vec::new();
     let mut budget = opts.count;
 
     while shard_idx < N_SHARDS && budget > 0 {
-        let shard = ctx.store.shard_at(shard_idx).read();
-        let mut seen = 0usize;
-        let mut exhausted = true;
-        for (key, e) in shard.map.iter() {
-            if seen < offset {
+        let (exhausted, seen) = read_shard(ctx, shard_idx, |shard, now| {
+            let mut seen = 0usize;
+            let mut exhausted = true;
+            for (key, e) in shard.map.iter() {
+                if seen < offset {
+                    seen += 1;
+                    continue;
+                }
+                if budget == 0 {
+                    exhausted = false;
+                    break;
+                }
                 seen += 1;
-                continue;
+                budget -= 1;
+                if e.is_expired(now) {
+                    continue;
+                }
+                if opts.pattern.as_deref().is_none_or(|p| glob_match(p, key)) {
+                    out.push(Reply::Bulk(key.to_vec()));
+                }
             }
-            if budget == 0 {
-                exhausted = false;
-                break;
-            }
-            seen += 1;
-            budget -= 1;
-            if e.is_expired(now) {
-                continue;
-            }
-            if opts.pattern.as_deref().is_none_or(|p| glob_match(p, key)) {
-                out.push(Reply::Bulk(key.clone()));
-            }
-        }
+            (exhausted, seen)
+        });
         if exhausted {
             shard_idx += 1;
             offset = 0;
@@ -116,14 +115,14 @@ pub fn expire(ctx: &mut Ctx, args: &Args) -> Reply {
         "EXPIREAT" => n.saturating_mul(1000),
         _ => n,
     };
-    write_key(ctx.store, &args[1], |shard, now| {
+    write_key(ctx, &args[1], |shard, now| {
         match shard.get_mut(&args[1], now) {
             None => Reply::Int(0),
             Some(e) => {
                 if at_ms <= now as i64 {
-                    shard.map.remove(&args[1]);
+                    shard.map.remove(args[1].as_slice());
                 } else {
-                    e.expire_at = Some(at_ms as u64);
+                    e.set_expire_at(Some(at_ms as u64));
                 }
                 Reply::Int(1)
             }
@@ -134,43 +133,39 @@ pub fn expire(ctx: &mut Ctx, args: &Args) -> Reply {
 /// TTL / PTTL
 pub fn ttl(ctx: &mut Ctx, args: &Args) -> Reply {
     let in_seconds = args[0].eq_ignore_ascii_case(b"TTL");
-    read_key(ctx.store, &args[1], |shard, now| {
-        match shard.get(&args[1], now) {
-            None => Reply::Int(-2),
-            Some(e) => match e.expire_at {
-                None => Reply::Int(-1),
-                Some(at) => {
-                    let ms = at.saturating_sub(now) as i64;
-                    Reply::Int(if in_seconds { (ms + 999) / 1000 } else { ms })
-                }
-            },
-        }
+    read_key(ctx, &args[1], |shard, now| match shard.get(&args[1], now) {
+        None => Reply::Int(-2),
+        Some(e) => match e.expire_at() {
+            None => Reply::Int(-1),
+            Some(at) => {
+                let ms = at.saturating_sub(now) as i64;
+                Reply::Int(if in_seconds { (ms + 999) / 1000 } else { ms })
+            }
+        },
     })
 }
 
 /// EXPIRETIME / PEXPIRETIME
 pub fn expiretime(ctx: &mut Ctx, args: &Args) -> Reply {
     let in_seconds = args[0].eq_ignore_ascii_case(b"EXPIRETIME");
-    read_key(ctx.store, &args[1], |shard, now| {
-        match shard.get(&args[1], now) {
-            None => Reply::Int(-2),
-            Some(e) => match e.expire_at {
-                None => Reply::Int(-1),
-                Some(at) => Reply::Int(if in_seconds {
-                    (at / 1000) as i64
-                } else {
-                    at as i64
-                }),
-            },
-        }
+    read_key(ctx, &args[1], |shard, now| match shard.get(&args[1], now) {
+        None => Reply::Int(-2),
+        Some(e) => match e.expire_at() {
+            None => Reply::Int(-1),
+            Some(at) => Reply::Int(if in_seconds {
+                (at / 1000) as i64
+            } else {
+                at as i64
+            }),
+        },
     })
 }
 
 pub fn persist(ctx: &mut Ctx, args: &Args) -> Reply {
-    write_key(ctx.store, &args[1], |shard, now| {
+    write_key(ctx, &args[1], |shard, now| {
         match shard.get_mut(&args[1], now) {
-            Some(e) if e.expire_at.is_some() => {
-                e.expire_at = None;
+            Some(e) if e.expire_at().is_some() => {
+                e.set_expire_at(None);
                 Reply::Int(1)
             }
             _ => Reply::Int(0),

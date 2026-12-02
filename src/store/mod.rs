@@ -5,15 +5,16 @@
 //! commands lock exactly one shard for the duration of the operation, which
 //! is what makes command execution safely parallel across cores.
 //!
-//! Expiry is embedded in the entry (one lookup, like the C version) and is
-//! enforced lazily on access plus actively by a background sweeper.
+//! Expiry is embedded in the entry (one lookup, like Redis' separate expires
+//! dict avoided) and is enforced lazily on access plus actively by a
+//! background sweeper.
 
 pub mod value;
 
 use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
-use value::{Bytes, Value};
+use value::{Blob, Value};
 
 pub const N_SHARDS: usize = 256;
 
@@ -25,29 +26,49 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// A stored value plus its expiry. The deadline is a bare u64 (0 = never)
+/// instead of an `Option<u64>`, which saves 8 bytes of padding per key.
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub val: Value,
-    /// Absolute expiry in ms since epoch; `None` means the key persists.
-    pub expire_at: Option<u64>,
+    expire_at_ms: u64,
 }
 
 impl Entry {
     pub fn new(val: Value) -> Self {
         Entry {
             val,
-            expire_at: None,
+            expire_at_ms: 0,
         }
     }
 
+    pub fn with_expire(val: Value, expire_at: Option<u64>) -> Self {
+        Entry {
+            val,
+            expire_at_ms: expire_at.unwrap_or(0),
+        }
+    }
+
+    pub fn expire_at(&self) -> Option<u64> {
+        if self.expire_at_ms == 0 {
+            None
+        } else {
+            Some(self.expire_at_ms)
+        }
+    }
+
+    pub fn set_expire_at(&mut self, at: Option<u64>) {
+        self.expire_at_ms = at.unwrap_or(0);
+    }
+
     pub fn is_expired(&self, now: u64) -> bool {
-        matches!(self.expire_at, Some(at) if at <= now)
+        self.expire_at_ms != 0 && self.expire_at_ms <= now
     }
 }
 
 #[derive(Default)]
 pub struct Shard {
-    pub map: HashMap<Bytes, Entry>,
+    pub map: HashMap<Blob, Entry>,
 }
 
 impl Shard {
@@ -152,7 +173,7 @@ impl Store {
             for e in shard.map.values() {
                 if !e.is_expired(now) {
                     keys += 1;
-                    if e.expire_at.is_some() {
+                    if e.expire_at().is_some() {
                         expires += 1;
                     }
                 }
@@ -163,7 +184,9 @@ impl Store {
 
     pub fn flush(&self) {
         for s in &self.shards {
-            s.write().map.clear();
+            let mut shard = s.write();
+            shard.map.clear();
+            shard.map.shrink_to_fit();
         }
     }
 
@@ -185,6 +208,7 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use super::value::blob;
     use super::*;
 
     #[test]
@@ -194,11 +218,8 @@ mod tests {
         {
             let mut shard = store.shard_for(b"k").write();
             shard.map.insert(
-                b"k".to_vec(),
-                Entry {
-                    val: Value::Str(b"v".to_vec()),
-                    expire_at: Some(now + 10_000),
-                },
+                blob(b"k"),
+                Entry::with_expire(Value::Str(blob(b"v")), Some(now + 10_000)),
             );
         }
         assert!(store.shard_for(b"k").read().get(b"k", now).is_some());
@@ -218,14 +239,16 @@ mod tests {
         {
             let mut shard = store.shard_for(b"dead").write();
             shard.map.insert(
-                b"dead".to_vec(),
-                Entry {
-                    val: Value::Str(vec![]),
-                    expire_at: Some(now.saturating_sub(1)),
-                },
+                blob(b"dead"),
+                Entry::with_expire(Value::Str(blob(b"")), Some(now.saturating_sub(1))),
             );
         }
         assert_eq!(store.sweep_expired(0, N_SHARDS), 1);
         assert_eq!(store.len(), 0);
+    }
+
+    #[test]
+    fn entry_stays_small() {
+        assert!(std::mem::size_of::<Entry>() <= 32);
     }
 }

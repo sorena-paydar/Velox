@@ -5,6 +5,12 @@
 //! Handlers never await and never hold a shard lock across I/O, so commands
 //! from different connections execute in parallel on the runtime's worker
 //! threads.
+//!
+//! Handlers reach the keyspace only through the access helpers below. Outside
+//! a transaction they lock the one shard a key lives in; inside EXEC the
+//! transaction holds every shard's write lock (a `World`), and the same
+//! helpers use those pre-acquired guards instead — which is what makes a
+//! transaction atomic without any per-command cost on the normal path.
 
 pub mod hash;
 pub mod keyspace;
@@ -16,19 +22,57 @@ pub mod string;
 pub mod zset;
 
 use crate::resp::{Args, Reply};
-use crate::store::{now_ms, Shard, Store};
+use crate::store::{now_ms, Shard, Store, N_SHARDS};
+use parking_lot::RwLockWriteGuard;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
+/// Exclusive ownership of the whole keyspace: every shard's write lock,
+/// acquired in index order. Held for the duration of an EXEC.
+pub struct World<'w> {
+    guards: Vec<RwLockWriteGuard<'w, Shard>>,
+}
+
+impl<'w> World<'w> {
+    pub fn lock(store: &'w Store) -> World<'w> {
+        World {
+            guards: (0..N_SHARDS).map(|i| store.shard_at(i).write()).collect(),
+        }
+    }
+
+    pub fn shard(&self, idx: usize) -> &Shard {
+        &self.guards[idx]
+    }
+
+    pub fn shard_mut(&mut self, idx: usize) -> &mut Shard {
+        &mut self.guards[idx]
+    }
+
+    /// Two distinct shards, mutably.
+    pub fn two_mut(&mut self, a: usize, b: usize) -> (&mut Shard, &mut Shard) {
+        assert_ne!(a, b);
+        let (lo, hi) = (a.min(b), a.max(b));
+        let (left, right) = self.guards.split_at_mut(hi);
+        let (lo_g, hi_g) = (&mut *left[lo], &mut *right[0]);
+        if a < b {
+            (lo_g, hi_g)
+        } else {
+            (hi_g, lo_g)
+        }
+    }
+}
+
 /// Per-command execution context.
-pub struct Ctx<'a> {
+pub struct Ctx<'a, 'w> {
     pub store: &'a Arc<Store>,
     /// Directory holding persistence files (for SAVE/BGSAVE).
     pub dir: &'a Path,
     /// A write handler may set this to replace what gets propagated to the
     /// AOF (e.g. SPOP propagates the deterministic SREM of what it popped).
     pub prop_override: Option<Vec<Args>>,
+    /// Present while executing inside MULTI/EXEC: the whole keyspace, locked.
+    pub world: Option<&'a mut World<'w>>,
 }
 
 pub struct Cmd {
@@ -178,21 +222,18 @@ pub fn lookup(name: &str) -> Option<&'static Cmd> {
     table().get(name).copied()
 }
 
-/// Run one command. Returns the reply plus the command spec (when known), so
-/// the caller can decide on AOF propagation.
-pub fn dispatch(ctx: &mut Ctx, args: &Args) -> (Reply, Option<&'static Cmd>) {
+/// Resolve a command and validate its arity — shared by the dispatcher and by
+/// MULTI's queue-time validation.
+pub fn check(args: &Args) -> Result<&'static Cmd, Reply> {
     if args.is_empty() {
-        return (Reply::err("ERR empty command"), None);
+        return Err(Reply::err("ERR empty command"));
     }
     let name = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
     let Some(cmd) = lookup(&name) else {
-        return (
-            Reply::err(format!(
-                "ERR unknown command '{}'",
-                String::from_utf8_lossy(&args[0])
-            )),
-            None,
-        );
+        return Err(Reply::err(format!(
+            "ERR unknown command '{}'",
+            String::from_utf8_lossy(&args[0])
+        )));
     };
     let argc = args.len() as i32;
     let arity_ok = if cmd.arity >= 0 {
@@ -201,27 +242,60 @@ pub fn dispatch(ctx: &mut Ctx, args: &Args) -> (Reply, Option<&'static Cmd>) {
         argc >= -cmd.arity
     };
     if !arity_ok {
-        return (Reply::wrong_args(cmd.name), Some(cmd));
+        return Err(Reply::wrong_args(cmd.name));
     }
-    ((cmd.handler)(ctx, args), Some(cmd))
+    Ok(cmd)
+}
+
+/// Run one command. Returns the reply plus the command spec (when known), so
+/// the caller can decide on AOF propagation.
+pub fn dispatch(ctx: &mut Ctx, args: &Args) -> (Reply, Option<&'static Cmd>) {
+    match check(args) {
+        Ok(cmd) => ((cmd.handler)(ctx, args), Some(cmd)),
+        Err(reply) => (reply, None),
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Shared shard-access helpers
+// Shared shard-access helpers — the only way handlers touch the keyspace
 // ---------------------------------------------------------------------------
 
 /// Run `f` with read access to the shard holding `key`.
-pub fn read_key<T>(store: &Store, key: &[u8], f: impl FnOnce(&Shard, u64) -> T) -> T {
+pub fn read_key<T>(ctx: &Ctx, key: &[u8], f: impl FnOnce(&Shard, u64) -> T) -> T {
     let now = now_ms();
-    let shard = store.shard_for(key).read();
-    f(&shard, now)
+    let idx = ctx.store.shard_index(key);
+    match &ctx.world {
+        Some(world) => f(world.shard(idx), now),
+        None => f(&ctx.store.shard_at(idx).read(), now),
+    }
 }
 
 /// Run `f` with write access to the shard holding `key`.
-pub fn write_key<T>(store: &Store, key: &[u8], f: impl FnOnce(&mut Shard, u64) -> T) -> T {
+pub fn write_key<T>(ctx: &mut Ctx, key: &[u8], f: impl FnOnce(&mut Shard, u64) -> T) -> T {
     let now = now_ms();
-    let mut shard = store.shard_for(key).write();
-    f(&mut shard, now)
+    let idx = ctx.store.shard_index(key);
+    match &mut ctx.world {
+        Some(world) => f(world.shard_mut(idx), now),
+        None => f(&mut ctx.store.shard_at(idx).write(), now),
+    }
+}
+
+/// Run `f` with read access to shard `idx` (keyspace-wide commands).
+pub fn read_shard<T>(ctx: &Ctx, idx: usize, f: impl FnOnce(&Shard, u64) -> T) -> T {
+    let now = now_ms();
+    match &ctx.world {
+        Some(world) => f(world.shard(idx), now),
+        None => f(&ctx.store.shard_at(idx).read(), now),
+    }
+}
+
+/// Run `f` with write access to shard `idx` (keyspace-wide commands).
+pub fn write_shard<T>(ctx: &mut Ctx, idx: usize, f: impl FnOnce(&mut Shard, u64) -> T) -> T {
+    let now = now_ms();
+    match &mut ctx.world {
+        Some(world) => f(world.shard_mut(idx), now),
+        None => f(&mut ctx.store.shard_at(idx).write(), now),
+    }
 }
 
 /// Rewrite a successful write command into the form that should land in the

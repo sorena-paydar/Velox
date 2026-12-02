@@ -2,10 +2,10 @@
 
 use super::{read_key, write_key, Ctx};
 use crate::resp::{fmt_f64, parse_f64, parse_i64, Args, Reply};
-use crate::store::value::Value;
+use crate::store::value::{blob, Value};
 use crate::store::{now_ms, Entry};
 
-fn as_str(e: &Entry) -> Result<&Vec<u8>, Reply> {
+fn as_str(e: &Entry) -> Result<&[u8], Reply> {
     match &e.val {
         Value::Str(s) => Ok(s),
         _ => Err(Reply::wrong_type()),
@@ -13,19 +13,17 @@ fn as_str(e: &Entry) -> Result<&Vec<u8>, Reply> {
 }
 
 pub fn get(ctx: &mut Ctx, args: &Args) -> Reply {
-    read_key(ctx.store, &args[1], |shard, now| {
-        match shard.get(&args[1], now) {
-            None => Reply::Nil,
-            Some(e) => match as_str(e) {
-                Ok(s) => Reply::Bulk(s.clone()),
-                Err(r) => r,
-            },
-        }
+    read_key(ctx, &args[1], |shard, now| match shard.get(&args[1], now) {
+        None => Reply::Nil,
+        Some(e) => match as_str(e) {
+            Ok(s) => Reply::Bulk(s.to_vec()),
+            Err(r) => r,
+        },
     })
 }
 
 pub fn set(ctx: &mut Ctx, args: &Args) -> Reply {
-    let (key, val) = (&args[1], args[2].clone());
+    let key = &args[1];
     let mut expire_at: Option<u64> = None;
     let (mut nx, mut xx, mut keepttl, mut get_old) = (false, false, false, false);
     let now = now_ms();
@@ -60,12 +58,12 @@ pub fn set(ctx: &mut Ctx, args: &Args) -> Reply {
         return Reply::syntax();
     }
 
-    write_key(ctx.store, key, |shard, now| {
+    write_key(ctx, key, |shard, now| {
         let existing = shard.get_mut(key, now);
         let old_reply = if get_old {
             match &existing {
                 Some(e) => match as_str(e) {
-                    Ok(s) => Some(Reply::Bulk(s.clone())),
+                    Ok(s) => Some(Reply::Bulk(s.to_vec())),
                     Err(r) => return r,
                 },
                 None => Some(Reply::Nil),
@@ -77,29 +75,26 @@ pub fn set(ctx: &mut Ctx, args: &Args) -> Reply {
             return old_reply.unwrap_or(Reply::Nil);
         }
         let kept = if keepttl {
-            existing.and_then(|e| e.expire_at)
+            existing.and_then(|e| e.expire_at())
         } else {
             None
         };
         shard.map.insert(
-            key.clone(),
-            Entry {
-                val: Value::Str(val),
-                expire_at: expire_at.or(kept),
-            },
+            blob(key),
+            Entry::with_expire(Value::Str(blob(&args[2])), expire_at.or(kept)),
         );
         old_reply.unwrap_or(Reply::OK)
     })
 }
 
 pub fn setnx(ctx: &mut Ctx, args: &Args) -> Reply {
-    write_key(ctx.store, &args[1], |shard, now| {
+    write_key(ctx, &args[1], |shard, now| {
         if shard.get(&args[1], now).is_some() {
             Reply::Int(0)
         } else {
             shard
                 .map
-                .insert(args[1].clone(), Entry::new(Value::Str(args[2].clone())));
+                .insert(blob(&args[1]), Entry::new(Value::Str(blob(&args[2]))));
             Reply::Int(1)
         }
     })
@@ -122,57 +117,55 @@ pub fn setex(ctx: &mut Ctx, args: &Args) -> Reply {
     } else {
         n as u64
     };
-    write_key(ctx.store, &args[1], |shard, now| {
+    write_key(ctx, &args[1], |shard, now| {
         shard.map.insert(
-            args[1].clone(),
-            Entry {
-                val: Value::Str(args[3].clone()),
-                expire_at: Some(now + ms),
-            },
+            blob(&args[1]),
+            Entry::with_expire(Value::Str(blob(&args[3])), Some(now + ms)),
         );
         Reply::OK
     })
 }
 
 pub fn getset(ctx: &mut Ctx, args: &Args) -> Reply {
-    write_key(ctx.store, &args[1], |shard, now| {
+    write_key(ctx, &args[1], |shard, now| {
         let old = match shard.get(&args[1], now) {
             Some(e) => match as_str(e) {
-                Ok(s) => Reply::Bulk(s.clone()),
+                Ok(s) => Reply::Bulk(s.to_vec()),
                 Err(r) => return r,
             },
             None => Reply::Nil,
         };
         shard
             .map
-            .insert(args[1].clone(), Entry::new(Value::Str(args[2].clone())));
+            .insert(blob(&args[1]), Entry::new(Value::Str(blob(&args[2]))));
         old
     })
 }
 
 pub fn getdel(ctx: &mut Ctx, args: &Args) -> Reply {
-    write_key(ctx.store, &args[1], |shard, now| {
-        match shard.get(&args[1], now) {
-            Some(e) => match as_str(e) {
-                Ok(s) => {
-                    let out = Reply::Bulk(s.clone());
-                    shard.map.remove(&args[1]);
-                    out
-                }
-                Err(r) => r,
-            },
-            None => Reply::Nil,
-        }
+    write_key(ctx, &args[1], |shard, now| match shard.get(&args[1], now) {
+        Some(e) => match as_str(e) {
+            Ok(s) => {
+                let out = Reply::Bulk(s.to_vec());
+                shard.map.remove(args[1].as_slice());
+                out
+            }
+            Err(r) => r,
+        },
+        None => Reply::Nil,
     })
 }
 
 pub fn append(ctx: &mut Ctx, args: &Args) -> Reply {
-    write_key(ctx.store, &args[1], |shard, now| {
+    write_key(ctx, &args[1], |shard, now| {
         match shard.get_mut(&args[1], now) {
             Some(e) => match &mut e.val {
                 Value::Str(s) => {
-                    s.extend_from_slice(&args[2]);
-                    Reply::Int(s.len() as i64)
+                    let mut grown: Vec<u8> = std::mem::take(s).into();
+                    grown.extend_from_slice(&args[2]);
+                    let len = grown.len() as i64;
+                    *s = grown.into();
+                    Reply::Int(len)
                 }
                 _ => Reply::wrong_type(),
             },
@@ -180,7 +173,7 @@ pub fn append(ctx: &mut Ctx, args: &Args) -> Reply {
                 let len = args[2].len() as i64;
                 shard
                     .map
-                    .insert(args[1].clone(), Entry::new(Value::Str(args[2].clone())));
+                    .insert(blob(&args[1]), Entry::new(Value::Str(blob(&args[2]))));
                 Reply::Int(len)
             }
         }
@@ -188,14 +181,12 @@ pub fn append(ctx: &mut Ctx, args: &Args) -> Reply {
 }
 
 pub fn strlen(ctx: &mut Ctx, args: &Args) -> Reply {
-    read_key(ctx.store, &args[1], |shard, now| {
-        match shard.get(&args[1], now) {
-            None => Reply::Int(0),
-            Some(e) => match as_str(e) {
-                Ok(s) => Reply::Int(s.len() as i64),
-                Err(r) => r,
-            },
-        }
+    read_key(ctx, &args[1], |shard, now| match shard.get(&args[1], now) {
+        None => Reply::Int(0),
+        Some(e) => match as_str(e) {
+            Ok(s) => Reply::Int(s.len() as i64),
+            Err(r) => r,
+        },
     })
 }
 
@@ -225,17 +216,15 @@ pub fn getrange(ctx: &mut Ctx, args: &Args) -> Reply {
     let (Some(start), Some(end)) = (parse_i64(&args[2]), parse_i64(&args[3])) else {
         return Reply::not_int();
     };
-    read_key(ctx.store, &args[1], |shard, now| {
-        match shard.get(&args[1], now) {
-            None => Reply::Bulk(vec![]),
-            Some(e) => match as_str(e) {
-                Ok(s) => match clamp_range(start, end, s.len()) {
-                    Some((a, b)) => Reply::Bulk(s[a..=b].to_vec()),
-                    None => Reply::Bulk(vec![]),
-                },
-                Err(r) => r,
+    read_key(ctx, &args[1], |shard, now| match shard.get(&args[1], now) {
+        None => Reply::Bulk(vec![]),
+        Some(e) => match as_str(e) {
+            Ok(s) => match clamp_range(start, end, s.len()) {
+                Some((a, b)) => Reply::Bulk(s[a..=b].to_vec()),
+                None => Reply::Bulk(vec![]),
             },
-        }
+            Err(r) => r,
+        },
     })
 }
 
@@ -259,7 +248,7 @@ pub fn incr(ctx: &mut Ctx, args: &Args) -> Reply {
             }
         }
     };
-    write_key(ctx.store, &args[1], |shard, now| {
+    write_key(ctx, &args[1], |shard, now| {
         match shard.get_mut(&args[1], now) {
             Some(e) => match &mut e.val {
                 Value::Str(s) => {
@@ -269,15 +258,15 @@ pub fn incr(ctx: &mut Ctx, args: &Args) -> Reply {
                     let Some(next) = cur.checked_add(step) else {
                         return Reply::err("ERR increment or decrement would overflow");
                     };
-                    *s = next.to_string().into_bytes();
+                    *s = next.to_string().into_bytes().into();
                     Reply::Int(next)
                 }
                 _ => Reply::wrong_type(),
             },
             None => {
                 shard.map.insert(
-                    args[1].clone(),
-                    Entry::new(Value::Str(step.to_string().into_bytes())),
+                    blob(&args[1]),
+                    Entry::new(Value::Str(step.to_string().into_bytes().into())),
                 );
                 Reply::Int(step)
             }
@@ -289,7 +278,7 @@ pub fn incrbyfloat(ctx: &mut Ctx, args: &Args) -> Reply {
     let Some(step) = parse_f64(&args[2]) else {
         return Reply::not_float();
     };
-    write_key(ctx.store, &args[1], |shard, now| {
+    write_key(ctx, &args[1], |shard, now| {
         match shard.get_mut(&args[1], now) {
             Some(e) => match &mut e.val {
                 Value::Str(s) => {
@@ -300,8 +289,9 @@ pub fn incrbyfloat(ctx: &mut Ctx, args: &Args) -> Reply {
                     if next.is_nan() || next.is_infinite() {
                         return Reply::err("ERR increment would produce NaN or Infinity");
                     }
-                    *s = fmt_f64(next).into_bytes();
-                    Reply::Bulk(s.clone())
+                    let encoded = fmt_f64(next).into_bytes();
+                    *s = encoded.clone().into();
+                    Reply::Bulk(encoded)
                 }
                 _ => Reply::wrong_type(),
             },
@@ -309,11 +299,12 @@ pub fn incrbyfloat(ctx: &mut Ctx, args: &Args) -> Reply {
                 if step.is_infinite() {
                     return Reply::err("ERR increment would produce NaN or Infinity");
                 }
-                let s = fmt_f64(step).into_bytes();
-                shard
-                    .map
-                    .insert(args[1].clone(), Entry::new(Value::Str(s.clone())));
-                Reply::Bulk(s)
+                let encoded = fmt_f64(step).into_bytes();
+                shard.map.insert(
+                    blob(&args[1]),
+                    Entry::new(Value::Str(encoded.clone().into())),
+                );
+                Reply::Bulk(encoded)
             }
         }
     })
@@ -323,11 +314,12 @@ pub fn mget(ctx: &mut Ctx, args: &Args) -> Reply {
     let out = args[1..]
         .iter()
         .map(|key| {
-            read_key(ctx.store, key, |shard, now| match shard.get(key, now) {
-                Some(Entry {
-                    val: Value::Str(s), ..
-                }) => Reply::Bulk(s.clone()),
-                _ => Reply::Nil,
+            read_key(ctx, key, |shard, now| match shard.get(key, now) {
+                Some(e) => match &e.val {
+                    Value::Str(s) => Reply::Bulk(s.to_vec()),
+                    _ => Reply::Nil,
+                },
+                None => Reply::Nil,
             })
         })
         .collect();
@@ -339,10 +331,10 @@ pub fn mset(ctx: &mut Ctx, args: &Args) -> Reply {
         return Reply::wrong_args("MSET");
     }
     for pair in args[1..].chunks(2) {
-        write_key(ctx.store, &pair[0], |shard, _| {
+        write_key(ctx, &pair[0], |shard, _| {
             shard
                 .map
-                .insert(pair[0].clone(), Entry::new(Value::Str(pair[1].clone())));
+                .insert(blob(&pair[0]), Entry::new(Value::Str(blob(&pair[1]))));
         });
     }
     Reply::OK
@@ -352,10 +344,10 @@ pub fn msetnx(ctx: &mut Ctx, args: &Args) -> Reply {
     if args.len() % 2 != 1 {
         return Reply::wrong_args("MSETNX");
     }
-    // Check-then-set is not atomic across shards; matching the C version,
+    // Check-then-set is not atomic across shards outside a transaction;
     // MSETNX is best-effort when keys race across different shards.
     let any_exists = args[1..].chunks(2).any(|pair| {
-        read_key(ctx.store, &pair[0], |shard, now| {
+        read_key(ctx, &pair[0], |shard, now| {
             shard.get(&pair[0], now).is_some()
         })
     });
@@ -363,10 +355,10 @@ pub fn msetnx(ctx: &mut Ctx, args: &Args) -> Reply {
         return Reply::Int(0);
     }
     for pair in args[1..].chunks(2) {
-        write_key(ctx.store, &pair[0], |shard, _| {
+        write_key(ctx, &pair[0], |shard, _| {
             shard
                 .map
-                .insert(pair[0].clone(), Entry::new(Value::Str(pair[1].clone())));
+                .insert(blob(&pair[0]), Entry::new(Value::Str(blob(&pair[1]))));
         });
     }
     Reply::Int(1)

@@ -146,6 +146,18 @@ A truncated final command (crash mid-append) is detected and ignored.
   shared counter (asserting no lost updates), SCAN completeness over 500
   keys, snapshot restore, and AOF replay including the SPOP/EXPIRE rewrites.
 
+## Transactions
+
+`MULTI`/`EXEC`/`DISCARD` follow Redis semantics: commands queue with
+`+QUEUED`, queue-time validation failures poison the transaction
+(`EXECABORT`), runtime errors inside EXEC do not abort the rest, and
+`DISCARD` drops the queue. Atomicity comes from EXEC taking every shard's
+write lock in index order for the duration of the queue — heavyweight for
+the transaction, but **zero cost on the normal path**: non-transactional
+commands take exactly the same single-shard locks as before. `WATCH` is not
+implemented yet. `SAVE` is refused inside MULTI (the snapshot writer takes
+shard locks the transaction already holds); `BGSAVE` is fine.
+
 ## Known trade-offs
 
 - `ZRANK` and score-range scans are O(n) over the B-tree iterator (vs. a
@@ -153,7 +165,11 @@ A truncated final command (crash mid-append) is detected and ignored.
 - `SCAN` cursors are positional per shard; like Redis, a scan concurrent with
   writes is best-effort — keys present for the whole scan are always
   returned, but the guarantee is only per stable keyspace.
-- Multi-key commands are not cross-shard transactions (see above).
+- Multi-key commands are not cross-shard transactions outside MULTI/EXEC
+  (see above).
+- Per-key memory is ~170 bytes for small values (boxed collection variants,
+  `Box<[u8]>` storage, sentinel expiry) vs ~151 for Redis — a 13% premium,
+  down from 75% before the layout pass.
 - Deeply pipelined write bursts contend on shard write-locks: SET tracks
   Redis through pipeline depth 16 and pulls ahead ~2× at depth 32, where
   reads lead from depth 16. The write path is the optimization frontier.
@@ -162,7 +178,8 @@ A truncated final command (crash mid-append) is detected and ignored.
 
 ## Roadmap
 
-- [ ] `MULTI`/`EXEC` (per-connection queue, cross-shard ordered locking)
+- [x] `MULTI`/`EXEC`/`DISCARD` (queue per connection, EXEC locks all shards)
+- [ ] `WATCH` (optimistic locking; needs cheap per-key versioning)
 - [ ] Pub/Sub
 - [ ] Skiplist-backed zset for O(log n) ranks
 - [ ] AOF rewrite/compaction (`BGREWRITEAOF`)

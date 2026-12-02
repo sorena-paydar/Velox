@@ -90,6 +90,7 @@ pub fn replay(store: &Arc<Store>, dir: &Path) -> io::Result<usize> {
                     store,
                     dir,
                     prop_override: None,
+                    world: None,
                 };
                 let (reply, _) = cmd::dispatch(&mut ctx, &args);
                 if reply.is_err() {

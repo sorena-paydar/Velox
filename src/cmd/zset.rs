@@ -3,17 +3,40 @@
 use super::scan::{glob_match, parse_scan_opts, scan_collection};
 use super::{read_key, write_key, Ctx};
 use crate::resp::{fmt_f64, parse_f64, parse_i64, Args, Reply};
-use crate::store::value::{Value, ZSet};
+use crate::store::value::{blob, Value, ZSet};
 use crate::store::Entry;
 
 fn with_zset<T>(ctx: &Ctx, key: &[u8], missing: T, f: impl FnOnce(&ZSet) -> T) -> Result<T, Reply> {
-    read_key(ctx.store, key, |shard, now| match shard.get(key, now) {
+    read_key(ctx, key, |shard, now| match shard.get(key, now) {
         None => Ok(missing),
         Some(e) => match &e.val {
             Value::ZSet(z) => Ok(f(z)),
             _ => Err(Reply::wrong_type()),
         },
     })
+}
+
+fn entry_zset<'s>(
+    shard: &'s mut crate::store::Shard,
+    key: &[u8],
+    now: u64,
+) -> Result<&'s mut ZSet, Reply> {
+    match shard.get_mut(key, now) {
+        Some(e) => {
+            if !matches!(e.val, Value::ZSet(_)) {
+                return Err(Reply::wrong_type());
+            }
+        }
+        None => {
+            shard
+                .map
+                .insert(blob(key), Entry::new(Value::ZSet(Box::default())));
+        }
+    }
+    match &mut shard.map.get_mut(key).unwrap().val {
+        Value::ZSet(z) => Ok(z),
+        _ => unreachable!(),
+    }
 }
 
 /// A score bound: `(5.0` is exclusive, `5.0` inclusive, `±inf` open.
@@ -85,33 +108,22 @@ pub fn zadd(ctx: &mut Ctx, args: &Args) -> Reply {
         let Some(score) = parse_f64(&pair[0]) else {
             return Reply::not_float();
         };
-        parsed.push((score, pair[1].clone()));
+        parsed.push((score, &pair[1]));
     }
 
-    write_key(ctx.store, &args[1], |shard, now| {
+    write_key(ctx, &args[1], |shard, now| {
         let exists = shard.get(&args[1], now).is_some();
         if !exists && xx {
             return if incr { Reply::Nil } else { Reply::Int(0) };
         }
-        let z = match shard.get_mut(&args[1], now) {
-            Some(e) => match &mut e.val {
-                Value::ZSet(z) => z,
-                _ => return Reply::wrong_type(),
-            },
-            None => {
-                shard
-                    .map
-                    .insert(args[1].clone(), Entry::new(Value::ZSet(ZSet::default())));
-                match &mut shard.map.get_mut(&args[1]).unwrap().val {
-                    Value::ZSet(z) => z,
-                    _ => unreachable!(),
-                }
-            }
+        let z = match entry_zset(shard, &args[1], now) {
+            Ok(z) => z,
+            Err(r) => return r,
         };
         let (mut added, mut changed) = (0i64, 0i64);
         let mut incr_result: Option<f64> = None;
         for (score, member) in parsed {
-            let old = z.score(&member);
+            let old = z.score(member);
             let new_score = if incr {
                 match old {
                     Some(o) => {
@@ -139,12 +151,12 @@ pub fn zadd(ctx: &mut Ctx, args: &Args) -> Reply {
             match old {
                 Some(o) => {
                     if o != new_score {
-                        z.insert(member, new_score);
+                        z.insert(blob(member), new_score);
                         changed += 1;
                     }
                 }
                 None => {
-                    z.insert(member, new_score);
+                    z.insert(blob(member), new_score);
                     added += 1;
                     changed += 1;
                 }
@@ -152,7 +164,7 @@ pub fn zadd(ctx: &mut Ctx, args: &Args) -> Reply {
             incr_result = Some(new_score);
         }
         if z.is_empty() {
-            shard.map.remove(&args[1]);
+            shard.map.remove(args[1].as_slice());
         }
         if incr {
             match incr_result {
@@ -200,27 +212,16 @@ pub fn zincrby(ctx: &mut Ctx, args: &Args) -> Reply {
     let Some(step) = parse_f64(&args[2]) else {
         return Reply::not_float();
     };
-    write_key(ctx.store, &args[1], |shard, now| {
-        let z = match shard.get_mut(&args[1], now) {
-            Some(e) => match &mut e.val {
-                Value::ZSet(z) => z,
-                _ => return Reply::wrong_type(),
-            },
-            None => {
-                shard
-                    .map
-                    .insert(args[1].clone(), Entry::new(Value::ZSet(ZSet::default())));
-                match &mut shard.map.get_mut(&args[1]).unwrap().val {
-                    Value::ZSet(z) => z,
-                    _ => unreachable!(),
-                }
-            }
+    write_key(ctx, &args[1], |shard, now| {
+        let z = match entry_zset(shard, &args[1], now) {
+            Ok(z) => z,
+            Err(r) => return r,
         };
         let next = z.score(&args[3]).unwrap_or(0.0) + step;
         if next.is_nan() {
             return Reply::err("ERR resulting score is not a number (NaN)");
         }
-        z.insert(args[3].clone(), next);
+        z.insert(blob(&args[3]), next);
         Reply::bulk_from_f64(next)
     })
 }
@@ -235,7 +236,7 @@ pub fn zpop(ctx: &mut Ctx, args: &Args) -> Reply {
             _ => return Reply::err("ERR value is out of range, must be positive"),
         },
     };
-    write_key(ctx.store, &args[1], |shard, now| {
+    write_key(ctx, &args[1], |shard, now| {
         let Some(e) = shard.get_mut(&args[1], now) else {
             return Reply::Array(vec![]);
         };
@@ -247,14 +248,14 @@ pub fn zpop(ctx: &mut Ctx, args: &Args) -> Reply {
             let popped = if min { z.pop_min() } else { z.pop_max() };
             match popped {
                 Some((score, member)) => {
-                    out.push(Reply::Bulk(member));
+                    out.push(Reply::Bulk(member.into_vec()));
                     out.push(Reply::bulk_from_f64(score));
                 }
                 None => break,
             }
         }
         if z.is_empty() {
-            shard.map.remove(&args[1]);
+            shard.map.remove(args[1].as_slice());
         }
         Reply::Array(out)
     })
@@ -274,7 +275,7 @@ pub fn zrange(ctx: &mut Ctx, args: &Args) -> Reply {
         }
     }
     match with_zset(ctx, &args[1], Reply::Array(vec![]), |z| {
-        let items: Vec<(f64, &Vec<u8>)> = if rev {
+        let items: Vec<(f64, &_)> = if rev {
             z.iter().rev().collect()
         } else {
             z.iter().collect()
@@ -284,7 +285,7 @@ pub fn zrange(ctx: &mut Ctx, args: &Args) -> Reply {
             Some((a, b)) => {
                 let mut out = Vec::new();
                 for (score, member) in &items[a..=b] {
-                    out.push(Reply::Bulk((*member).clone()));
+                    out.push(Reply::Bulk(member.to_vec()));
                     if withscores {
                         out.push(Reply::bulk_from_f64(*score));
                     }
@@ -334,8 +335,8 @@ pub fn zrangebyscore(ctx: &mut Ctx, args: &Args) -> Reply {
     }
     match with_zset(ctx, &args[1], Reply::Array(vec![]), |z| {
         let mut out = Vec::new();
-        let mut push = |score: f64, member: &Vec<u8>| {
-            out.push(Reply::Bulk(member.clone()));
+        let mut push = |score: f64, member: &[u8]| {
+            out.push(Reply::Bulk(member.to_vec()));
             if withscores {
                 out.push(Reply::bulk_from_f64(score));
             }
@@ -375,7 +376,7 @@ pub fn zrank(ctx: &mut Ctx, args: &Args) -> Reply {
 }
 
 pub fn zrem(ctx: &mut Ctx, args: &Args) -> Reply {
-    write_key(ctx.store, &args[1], |shard, now| {
+    write_key(ctx, &args[1], |shard, now| {
         let Some(e) = shard.get_mut(&args[1], now) else {
             return Reply::Int(0);
         };
@@ -389,7 +390,7 @@ pub fn zrem(ctx: &mut Ctx, args: &Args) -> Reply {
             }
         }
         if z.is_empty() {
-            shard.map.remove(&args[1]);
+            shard.map.remove(args[1].as_slice());
         }
         Reply::Int(removed)
     })
@@ -400,21 +401,19 @@ pub fn zscan(ctx: &mut Ctx, args: &Args) -> Reply {
         Ok(o) => o,
         Err(r) => return r,
     };
-    read_key(ctx.store, &args[1], |shard, now| {
-        match shard.get(&args[1], now) {
-            None => Reply::Array(vec![Reply::Bulk(b"0".to_vec()), Reply::Array(vec![])]),
-            Some(e) => match &e.val {
-                Value::ZSet(z) => scan_collection(
-                    z.iter(),
-                    &opts,
-                    |(_, m)| opts.pattern.as_deref().is_none_or(|p| glob_match(p, m)),
-                    |(s, m), out| {
-                        out.push(Reply::Bulk((*m).clone()));
-                        out.push(Reply::Bulk(fmt_f64(*s).into_bytes()));
-                    },
-                ),
-                _ => Reply::wrong_type(),
-            },
-        }
+    read_key(ctx, &args[1], |shard, now| match shard.get(&args[1], now) {
+        None => Reply::Array(vec![Reply::Bulk(b"0".to_vec()), Reply::Array(vec![])]),
+        Some(e) => match &e.val {
+            Value::ZSet(z) => scan_collection(
+                z.iter(),
+                &opts,
+                |(_, m)| opts.pattern.as_deref().is_none_or(|p| glob_match(p, m)),
+                |(s, m), out| {
+                    out.push(Reply::Bulk(m.to_vec()));
+                    out.push(Reply::Bulk(fmt_f64(*s).into_bytes()));
+                },
+            ),
+            _ => Reply::wrong_type(),
+        },
     })
 }
