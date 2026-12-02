@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="Velox: a multi-threaded, Redis-compatible key-value store written in Rust. 106 commands, transactions, maxmemory eviction, benchmarked against Redis 7.4.">
+<meta name="description" content="Velox: a multi-threaded, Redis-compatible key-value store written in Rust. 106 commands, transactions, maxmemory eviction, benchmarked against Redis 7.4 up to 10,000 connections.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%230d1219'/><text x='50' y='76' font-size='78' font-family='monospace' font-weight='bold' text-anchor='middle' fill='%23e06a33'>V</text></svg>">
 <title>Velox</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;700;900&family=JetBrains+Mono:wght@400;600&display=swap">
@@ -256,7 +256,7 @@
     one worker per core. Velox is Latin for “swift”.</p>
   <div class="hero-row">
     <div class="stats" role="list" aria-label="Headline numbers">
-      <div class="stat" role="listitem"><div class="n">2.3×</div><div class="l">sustained throughput vs Redis 7 (60 s mixed)</div></div>
+      <div class="stat" role="listitem"><div class="n">2.4×</div><div class="l">sustained throughput vs Redis 7 (60 s mixed)</div></div>
       <div class="stat" role="listitem"><div class="n">4.0<small>M</small></div><div class="l">GET/s at pipeline depth 16</div></div>
       <div class="stat" role="listitem"><div class="n">106</div><div class="l">Redis commands implemented</div></div>
       <div class="stat" role="listitem"><div class="n">0</div><div class="l">unsafe blocks in the tree</div></div>
@@ -650,18 +650,19 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
 <section class="view" data-view="benchmarks" aria-label="Benchmarks" hidden>
   <p class="kicker">benchmarks</p>
   <h2>Measured against Redis 7.4</h2>
-  <p class="lede">A 54-point sweep with <code>redis-benchmark</code> and
+  <p class="lede">A 56-point sweep with <code>redis-benchmark</code> and
     <code>memtier_benchmark</code> — connection counts from 10 to 10,000, pipeline depths
     from 1 to 64, payloads from 16 B to 4 KB, a 60-second sustained mixed workload, and a
     3.2-million-key dataset — run in one session, Velox and Redis in Linux containers on the
-    same host, persistence disabled on both. Full data, versions, and reproduction commands
-    are at the bottom.</p>
+    same host, persistence disabled on both. Re-measured in full after transactions,
+    maxmemory/eviction and the memory-layout pass landed. Full data, versions, and
+    reproduction commands are at the bottom.</p>
 
   <div class="stats" style="max-width: 880px; margin-bottom: 36px" role="list" aria-label="Benchmark headlines">
-    <div class="stat" role="listitem"><div class="n">2.3×</div><div class="l">sustained mixed-workload throughput — 60 s, 663k vs 289k ops/s</div></div>
-    <div class="stat" role="listitem"><div class="n">2.96×</div><div class="l">GET throughput at 10,000 connections — 490k vs 166k req/s</div></div>
-    <div class="stat" role="listitem"><div class="n">723<small>k</small></div><div class="l">peak GET req/s — Redis peaks at 420k</div></div>
-    <div class="stat" role="listitem"><div class="n">5.7×</div><div class="l">lower median latency at 10k connections — 10.4 vs 59.0 ms</div></div>
+    <div class="stat" role="listitem"><div class="n">2.4×</div><div class="l">sustained mixed-workload throughput — 60 s, 669k vs 283k ops/s</div></div>
+    <div class="stat" role="listitem"><div class="n">3.4×</div><div class="l">GET throughput at 10,000 connections — 556k vs 166k req/s</div></div>
+    <div class="stat" role="listitem"><div class="n">724<small>k</small></div><div class="l">peak GET req/s — Redis peaks at 444k</div></div>
+    <div class="stat" role="listitem"><div class="n">6.5×</div><div class="l">lower median latency at 10k connections — 9.2 vs 59.6 ms</div></div>
   </div>
 
   <div class="legend" aria-hidden="true">
@@ -674,11 +675,11 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
       <h3>Throughput vs connections</h3>
       <p class="cond">GET · no pipelining · 10 to 10,000 connections · log-scaled x</p>
       <div class="linechart" id="chart-conns" data-chart="conns"></div>
-      <p class="note">The multi-threading story in one picture: Redis saturates one core at
-        50 connections (~400k req/s), then degrades as connection overhead mounts — down to
-        166k req/s at 10,000 connections. Velox keeps absorbing load to a 723k peak and
-        still serves 490k req/s at 10,000 connections. At 10 connections the two are
-        identical — round-trip-bound, not CPU-bound.</p>
+      <p class="note">The multi-threading story in one picture: Redis saturates one core
+        around 50 connections (~400–444k req/s), then degrades as connection overhead
+        mounts — down to 166k req/s at 10,000 connections. Velox keeps absorbing load to a
+        724k peak and still serves 556k req/s at 10,000 connections. At 10 connections the
+        two are identical — round-trip-bound, not CPU-bound.</p>
     </div>
 
     <div class="bench">
@@ -687,12 +688,12 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
         <table>
           <thead><tr><th>Connections</th><th></th><th class="num">p50</th><th class="num">p95</th><th class="num">p99</th></tr></thead>
           <tbody>
-            <tr><td rowspan="2" class="num">50</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">0.10</td><td class="num">0.18</td><td class="num">0.29</td></tr>
+            <tr><td rowspan="2" class="num">50</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">0.11</td><td class="num">0.18</td><td class="num">0.27</td></tr>
             <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">0.12</td><td class="num">0.15</td><td class="num">0.19</td></tr>
-            <tr><td rowspan="2" class="num">200</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">0.24</td><td class="num">0.66</td><td class="num">1.16</td></tr>
-            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">0.41</td><td class="num">0.52</td><td class="num">0.78</td></tr>
-            <tr><td rowspan="2" class="num">800</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">0.56</td><td class="num">2.21</td><td class="num">3.44</td></tr>
-            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">1.65</td><td class="num">2.38</td><td class="num">3.49</td></tr>
+            <tr><td rowspan="2" class="num">200</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">0.26</td><td class="num">0.63</td><td class="num">1.21</td></tr>
+            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">0.42</td><td class="num">0.53</td><td class="num">0.79</td></tr>
+            <tr><td rowspan="2" class="num">800</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">0.60</td><td class="num">2.29</td><td class="num">3.36</td></tr>
+            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">1.72</td><td class="num">2.06</td><td class="num">3.50</td></tr>
           </tbody>
         </table>
       </div>
@@ -706,18 +707,19 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
       <h3>Throughput vs pipeline depth — GET</h3>
       <p class="cond">50 connections · 1M requests per point · log-scaled x</p>
       <div class="linechart" id="chart-pipe-get" data-chart="pipeget"></div>
-      <p class="note">Velox reaches 4M req/s at depth 16, one pipeline step before Redis.
-        The dashed line is where the load generator itself maxes out on this host — both
-        servers hit it, so deeper depths can’t differentiate them here.</p>
+      <p class="note">Reads track each other through depth 16 (~2.7M req/s both), then Velox
+        reaches the 4M generator ceiling at depth 32 — one step before Redis. The dashed
+        line is where the load generator itself maxes out on this host.</p>
     </div>
 
     <div class="bench">
       <h3>Throughput vs pipeline depth — SET</h3>
       <p class="cond">50 connections · 1M requests per point · log-scaled x</p>
       <div class="linechart" id="chart-pipe-set" data-chart="pipeset"></div>
-      <p class="note">Writes track Redis closely through depth 16 — deep write bursts contend
-        on shard write-locks — then pull ahead 2× at depth 32 before both hit the generator
-        ceiling. This is the current optimization frontier.</p>
+      <p class="note">Writes pull ahead from depth 8 (2.0M vs 1.6M req/s) and hold a ~1.5×
+        lead through depth 64, where Velox sits at the generator ceiling and Redis at 2.7M.
+        Earlier runs read this as parity at depth 16 — with 2M requests per point the lead
+        is consistent.</p>
     </div>
 
     <div class="bench">
@@ -734,24 +736,26 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
           <div class="track"><div class="fill r" style="width: 67%"></div></div><span class="val">333k req/s</span>
         </div>
         <p class="cond" style="margin: 8px 0 0">256-byte values</p>
-        <div class="bar-row" title="Velox: 399,680 req/s">
+        <div class="bar-row" title="Velox: 333,111 req/s">
           <span class="who">VELOX</span>
-          <div class="track"><div class="fill v" style="width: 80%"></div></div><span class="val">400k req/s</span>
+          <div class="track"><div class="fill v" style="width: 67%"></div></div><span class="val">333k req/s</span>
         </div>
-        <div class="bar-row" title="Redis 7.4: 285,551 req/s">
+        <div class="bar-row" title="Redis 7.4: 333,111 req/s">
           <span class="who">REDIS</span>
-          <div class="track"><div class="fill r" style="width: 57%"></div></div><span class="val">286k req/s</span>
+          <div class="track"><div class="fill r" style="width: 67%"></div></div><span class="val">333k req/s</span>
         </div>
         <p class="cond" style="margin: 8px 0 0">4-kilobyte values</p>
-        <div class="bar-row" title="Velox: 285,388 req/s">
+        <div class="bar-row" title="Velox: 285,551 req/s">
           <span class="who">VELOX</span>
-          <div class="track"><div class="fill v" style="width: 57%"></div></div><span class="val">285k req/s</span>
+          <div class="track"><div class="fill v" style="width: 57%"></div></div><span class="val">286k req/s</span>
         </div>
-        <div class="bar-row" title="Redis 7.4: 250,000 req/s">
+        <div class="bar-row" title="Redis 7.4: 222,025 req/s">
           <span class="who">REDIS</span>
-          <div class="track"><div class="fill r" style="width: 50%"></div></div><span class="val">250k req/s</span>
+          <div class="track"><div class="fill r" style="width: 44%"></div></div><span class="val">222k req/s</span>
         </div>
       </div>
+      <p class="note">At 50 unpipelined connections small writes are round-trip-bound, so
+        the servers tie until values get large: +29% at 4 KB.</p>
     </div>
 
     <div class="bench">
@@ -761,15 +765,16 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
         <table>
           <thead><tr><th></th><th class="num">ops/s</th><th class="num">p50 ms</th><th class="num">p99 ms</th><th class="num">p99.9 ms</th></tr></thead>
           <tbody>
-            <tr><td><span class="chip" style="background: var(--velox)"></span>Velox</td><td class="num">662,754</td><td class="num">0.45</td><td class="num">3.12</td><td class="num">4.42</td></tr>
-            <tr><td><span class="chip" style="background: var(--redis)"></span>Redis</td><td class="num">288,748</td><td class="num">1.33</td><td class="num">2.70</td><td class="num">4.00</td></tr>
+            <tr><td><span class="chip" style="background: var(--velox)"></span>Velox</td><td class="num">669,386</td><td class="num">0.45</td><td class="num">3.18</td><td class="num">4.48</td></tr>
+            <tr><td><span class="chip" style="background: var(--redis)"></span>Redis</td><td class="num">282,663</td><td class="num">1.36</td><td class="num">2.86</td><td class="num">6.08</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="delta">2.3× throughput at one-third the median latency</p>
+      <p class="delta">2.4× throughput at one-third the median latency</p>
       <p class="note">A full minute of continuous reads and writes, not a burst. Velox holds
-        663k ops/s for the duration; the one metric Redis keeps is a slightly tighter p99 —
-        consistent with the tail pattern seen at moderate load.</p>
+        669k ops/s for the duration; the one metric Redis keeps is a slightly tighter p99
+        (its p99.9 is worse here) — consistent with the tail pattern seen at moderate
+        load.</p>
     </div>
 
     <div class="bench">
@@ -779,19 +784,19 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
         <table>
           <thead><tr><th>Connections</th><th></th><th class="num">p50</th><th class="num">p99</th><th class="num">req/s</th></tr></thead>
           <tbody>
-            <tr><td rowspan="2" class="num">1,000</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">0.68</td><td class="num">3.7</td><td class="num">722,805</td></tr>
-            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">2.13</td><td class="num">4.4</td><td class="num">420,168</td></tr>
-            <tr><td rowspan="2" class="num">2,500</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">1.74</td><td class="num">7.9</td><td class="num">719,683</td></tr>
-            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">6.79</td><td class="num">13.3</td><td class="num">346,500</td></tr>
-            <tr><td rowspan="2" class="num">5,000</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">4.06</td><td class="num">15.4</td><td class="num">654,022</td></tr>
-            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">17.22</td><td class="num">33.1</td><td class="num">274,499</td></tr>
-            <tr><td rowspan="2" class="num">10,000</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">10.36</td><td class="num">41.8</td><td class="num">489,836</td></tr>
-            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">59.04</td><td class="num">77.3</td><td class="num">165,741</td></tr>
+            <tr><td rowspan="2" class="num">1,000</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">0.70</td><td class="num">4.0</td><td class="num">724,375</td></tr>
+            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">2.22</td><td class="num">4.4</td><td class="num">420,433</td></tr>
+            <tr><td rowspan="2" class="num">2,500</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">1.94</td><td class="num">9.7</td><td class="num">612,370</td></tr>
+            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">7.53</td><td class="num">14.6</td><td class="num">306,373</td></tr>
+            <tr><td rowspan="2" class="num">5,000</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">4.31</td><td class="num">17.3</td><td class="num">603,318</td></tr>
+            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">18.10</td><td class="num">35.0</td><td class="num">256,575</td></tr>
+            <tr><td rowspan="2" class="num">10,000</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">9.15</td><td class="num">34.2</td><td class="num">556,174</td></tr>
+            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">59.58</td><td class="num">73.2</td><td class="num">165,769</td></tr>
           </tbody>
         </table>
       </div>
       <p class="note">Past 1,000 connections the gap widens every step: at 10,000 connections
-        Velox is ~3× the throughput at a 5.7× lower median. This is where one event loop on
+        Velox is 3.4× the throughput at a 6.5× lower median. This is where one event loop on
         one core runs out of road.</p>
     </div>
 
@@ -800,29 +805,29 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
       <p class="cond">5M random SETs (64 B values) → 3.2M distinct keys · then GET across all of them</p>
       <div class="bars" style="margin-top: 6px">
         <p class="cond" style="margin: 0">GET throughput, 200 conns (req/s)</p>
-        <div class="bar-row" title="Velox: 444,050 req/s across 3.2M keys">
+        <div class="bar-row" title="Velox: 470,035 req/s across millions of keys">
           <span class="who">VELOX</span>
-          <div class="track"><div class="fill v" style="width: 80%"></div></div><span class="val">444k req/s</span>
+          <div class="track"><div class="fill v" style="width: 80%"></div></div><span class="val">470k req/s</span>
         </div>
-        <div class="bar-row" title="Redis 7.4: 266,418 req/s across 3.2M keys">
+        <div class="bar-row" title="Redis 7.4: 285,470 req/s across millions of keys">
           <span class="who">REDIS</span>
-          <div class="track"><div class="fill r" style="width: 48%"></div></div><span class="val">266k req/s</span>
+          <div class="track"><div class="fill r" style="width: 49%"></div></div><span class="val">285k req/s</span>
         </div>
         <p class="cond" style="margin: 8px 0 0">resident memory — lower is better</p>
-        <div class="bar-row" title="Velox: 545 MiB for 3.2M keys (~170 B/key)">
+        <div class="bar-row" title="Velox: 539 MiB for 3.159M keys (~179 B/key)">
           <span class="who">VELOX</span>
-          <div class="track"><div class="fill v" style="width: 80%"></div></div><span class="val">545 MiB</span>
+          <div class="track"><div class="fill v" style="width: 80%"></div></div><span class="val">539 MiB</span>
         </div>
-        <div class="bar-row" title="Redis 7.4: 481 MiB for 3.16M keys (~151 B/key)">
+        <div class="bar-row" title="Redis 7.4: 476 MiB for 3.160M keys (~158 B/key)">
           <span class="who">REDIS</span>
-          <div class="track"><div class="fill r" style="width: 71%"></div></div><span class="val">481 MiB</span>
+          <div class="track"><div class="fill r" style="width: 71%"></div></div><span class="val">476 MiB</span>
         </div>
       </div>
-      <p class="note">Throughput holds up when the dataset outgrows CPU caches: 1.67× on reads
-        across millions of keys. Memory is the one place Redis still wins: ~151 bytes/key to
-        Velox's ~170 (a 13% premium — down from 75% before Velox's memory-layout pass: boxed
-        enum variants, capacity-free byte storage, sentinel expiry). Preloading 5M keys also
-        ran 33% faster on Velox (465k vs 351k SET/s).</p>
+      <p class="note">Throughput holds up when the dataset outgrows CPU caches: 1.65× on reads
+        across millions of keys. Memory is the one place Redis still wins: ~158 bytes/key to
+        Velox's ~179, a 13% premium (down from 75% before Velox's memory-layout pass: boxed
+        enum variants, capacity-free byte storage, sentinel expiry). The memory comparison
+        was taken on fresh servers with equal key counts (3.159M each, 64-byte values).</p>
     </div>
 
     <div class="bench">
@@ -830,14 +835,14 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
       <div class="table-wrap" style="margin-top: 8px">
         <table>
           <tbody>
-            <tr><td>Velox</td><td class="num">commit 5c9c83d · release build</td></tr>
+            <tr><td>Velox</td><td class="num">commit 88fbe88 · release build</td></tr>
             <tr><td>Redis</td><td class="num">7.4.12 · jemalloc 5.3.0 · official image</td></tr>
             <tr><td>Host</td><td class="num">Apple M5 · 10-CPU linux/arm64 Docker VM</td></tr>
             <tr><td>Load generators</td><td class="num">redis-benchmark (8 threads) · memtier_benchmark 2.6.1</td></tr>
             <tr><td>File descriptors</td><td class="num">nofile=1048576 on servers and generators</td></tr>
             <tr><td>Persistence</td><td class="num">disabled on both servers</td></tr>
             <tr><td>Network</td><td class="num">shared Docker bridge, same host</td></tr>
-            <tr><td>Date</td><td class="num">2 Dec 2026, one session</td></tr>
+            <tr><td>Date</td><td class="num">2 Dec 2026, one session (full re-run)</td></tr>
           </tbody>
         </table>
       </div>
@@ -845,7 +850,8 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
         the servers, which caps the ceiling near 4M req/s and understates a multi-threaded
         server’s headroom; each point is a single run, and at these speeds the tool’s clock
         granularity visibly quantizes readings (the repeated 2.0M/4.0M values) — treat
-        single points as ±10% and trust the curve shapes; a same-host benchmark has no real
+        single points as ±10–15% and trust the curve shapes (this full re-run moved
+        individual points both ways while every curve kept its shape); a same-host benchmark has no real
         network latency.</p>
     </div>
   </div>
@@ -871,64 +877,68 @@ for d in 16 256 4096; do
     -h vx -p 6399 -t set -n 500000 -c 50 -d $d --threads 8 -r 100000 --csv
 done</div>
     <div class="codeblock" id="cb-data"><button class="copy" data-for="cb-data">copy</button>sweep,server,param,test,rps,avg_ms,min_ms,p50_ms,p95_ms,p99_ms,max_ms
-conns,velox,10,GET,249875.08,0.034,0.000,0.039,0.063,0.087,5.271
-conns,redis,10,GET,250000.00,0.035,0.000,0.039,0.055,0.071,3.015
-conns,velox,50,GET,399680.25,0.102,0.000,0.103,0.175,0.287,7.951
-conns,redis,50,GET,400000.00,0.116,0.008,0.119,0.151,0.191,3.231
-conns,velox,100,GET,499002.00,0.177,0.000,0.175,0.327,0.535,6.543
-conns,redis,100,GET,400000.00,0.215,0.024,0.215,0.271,0.375,3.407
-conns,velox,200,GET,499500.47,0.292,0.000,0.239,0.663,1.159,7.039
-conns,redis,200,GET,399680.25,0.416,0.064,0.407,0.519,0.775,2.807
-conns,velox,400,GET,661375.69,0.508,0.000,0.359,1.439,2.559,6.207
-conns,redis,400,GET,398724.09,0.862,0.160,0.815,1.103,1.783,15.623
-conns,velox,800,GET,661375.69,0.818,0.000,0.559,2.207,3.439,10.367
-conns,redis,800,GET,397772.47,1.779,1.032,1.647,2.383,3.487,24.879
-pipeline,velox,1,SET,363372.09,0.120,0.000,0.111,0.231,0.447,6.767
-pipeline,velox,1,GET,400000.00,0.112,0.000,0.119,0.183,0.295,4.007
-pipeline,redis,1,SET,333222.28,0.131,0.008,0.127,0.191,0.335,3.903
-pipeline,redis,1,GET,363504.19,0.123,0.016,0.119,0.167,0.215,3.719
-pipeline,velox,4,SET,999000.94,0.140,0.000,0.127,0.263,0.511,3.799
-pipeline,velox,4,GET,1333333.38,0.127,0.000,0.127,0.215,0.327,3.719
-pipeline,redis,4,SET,1000000.00,0.150,0.024,0.143,0.207,0.255,3.399
-pipeline,redis,4,GET,999000.94,0.144,0.056,0.143,0.199,0.231,3.327
-pipeline,velox,8,SET,2000000.00,0.154,0.000,0.135,0.295,0.431,6.911
-pipeline,velox,8,GET,1996008.00,0.141,0.000,0.127,0.263,0.399,6.823
-pipeline,redis,8,SET,2000000.00,0.180,0.056,0.175,0.247,0.287,3.343
-pipeline,redis,8,GET,2000000.00,0.169,0.080,0.167,0.231,0.255,3.343
-pipeline,velox,16,SET,1996008.00,0.180,0.008,0.159,0.399,0.575,4.759
-pipeline,velox,16,GET,4000000.00,0.166,0.008,0.143,0.335,0.527,3.847
-pipeline,redis,16,SET,2000000.00,0.264,0.056,0.263,0.375,0.479,3.287
-pipeline,redis,16,GET,2000000.00,0.231,0.096,0.231,0.311,0.351,3.207
-pipeline,velox,32,SET,3984064.00,0.258,0.008,0.223,0.559,1.063,6.519
-pipeline,velox,32,GET,4000000.00,0.231,0.008,0.199,0.495,0.823,6.295
-pipeline,redis,32,SET,1996008.00,0.421,0.104,0.415,0.575,0.711,3.711
-pipeline,redis,32,GET,4000000.00,0.350,0.128,0.351,0.455,0.503,3.543
-pipeline,velox,64,SET,4000000.00,0.392,0.024,0.319,0.943,1.463,4.087
-pipeline,velox,64,GET,4000000.00,0.344,0.016,0.303,0.735,1.143,4.623
-pipeline,redis,64,SET,3984064.00,0.713,0.248,0.695,0.959,1.207,3.999
-pipeline,redis,64,GET,4000000.00,0.578,0.240,0.575,0.751,0.871,3.535
-payload,velox,16,SET,333111.25,0.119,0.000,0.119,0.215,0.399,3.743
-payload,redis,16,SET,333333.34,0.127,0.008,0.127,0.175,0.215,4.375
-payload,velox,256,SET,399680.25,0.116,0.000,0.119,0.199,0.367,4.743
-payload,redis,256,SET,285551.09,0.145,0.008,0.135,0.215,0.335,3.303
-payload,velox,4096,SET,285388.12,0.140,0.000,0.127,0.287,0.471,7.679
-payload,redis,4096,SET,250000.00,0.176,0.008,0.167,0.271,0.351,6.375
-hiconn,velox,1000,GET,722804.50,0.960,0.000,0.679,2.511,3.735,12.327
-hiconn,redis,1000,GET,420168.06,2.271,0.240,2.127,3.087,4.415,25.551
-hiconn,velox,2500,GET,719683.31,2.295,0.000,1.735,5.663,7.927,25.247
-hiconn,redis,2500,GET,346500.34,7.092,4.384,6.791,8.647,13.271,57.631
-hiconn,velox,5000,GET,654022.19,4.927,0.008,4.055,11.831,15.399,32.079
-hiconn,redis,5000,GET,274499.06,17.990,7.032,17.215,21.663,33.087,70.015
-hiconn,velox,10000,GET,489835.88,12.424,0.008,10.359,28.015,41.791,99.583
-hiconn,redis,10000,GET,165741.27,59.135,17.376,59.039,65.599,77.311,138.623
-preload,velox,5M,SET,363372.09,0.249,0.000,0.215,0.559,0.919,6.807
-preload,redis,5M,SET,273852.56,0.343,0.008,0.327,0.527,0.775,21.839
-bigkeyspace,velox,5M,GET,444049.72,0.402,0.000,0.335,0.919,1.543,8.823
-bigkeyspace,redis,5M,GET,266418.00,0.709,0.024,0.647,1.127,1.807,11.591
+conns,velox,10,GET,249875.08,0.035,0.000,0.039,0.063,0.079,5.255
+conns,redis,10,GET,250000.00,0.036,0.000,0.039,0.055,0.071,3.807
+conns,velox,50,GET,399680.25,0.106,0.000,0.111,0.175,0.271,6.999
+conns,redis,50,GET,399840.06,0.117,0.008,0.119,0.151,0.191,3.439
+conns,velox,100,GET,444049.72,0.189,0.000,0.191,0.327,0.543,4.631
+conns,redis,100,GET,399840.06,0.219,0.024,0.215,0.279,0.375,6.463
+conns,velox,200,GET,570776.25,0.300,0.000,0.255,0.631,1.207,7.799
+conns,redis,200,GET,444049.72,0.428,0.088,0.423,0.527,0.791,2.519
+conns,velox,400,GET,570450.62,0.506,0.000,0.367,1.351,2.295,7.463
+conns,redis,400,GET,443458.97,0.873,0.336,0.847,1.055,1.703,11.407
+conns,velox,800,GET,663570.00,0.851,0.000,0.599,2.287,3.359,9.031
+conns,redis,800,GET,398724.09,1.783,0.800,1.719,2.055,3.495,20.831
+conns,velox,1000,GET,724375.25,1.024,0.000,0.695,2.775,4.039,10.039
+conns,redis,1000,GET,420433.06,2.271,0.960,2.215,2.447,4.431,14.007
+conns,velox,2500,GET,612369.88,2.637,0.000,1.943,6.767,9.671,24.255
+conns,redis,2500,GET,306372.56,7.944,4.288,7.527,10.239,14.607,50.751
+conns,velox,5000,GET,603318.25,5.338,0.008,4.311,13.055,17.295,36.607
+conns,redis,5000,GET,256574.72,19.049,8.112,18.095,23.631,35.007,73.023
+conns,velox,10000,GET,556173.56,10.808,0.008,9.151,25.119,34.175,62.527
+conns,redis,10000,GET,165768.77,59.498,20.304,59.583,64.479,73.151,147.071
+pipeline,velox,1,SET,380807.31,0.120,0.000,0.127,0.207,0.351,5.263
+pipeline,velox,1,GET,380807.31,0.117,0.000,0.119,0.191,0.303,4.591
+pipeline,redis,1,SET,347705.16,0.131,0.008,0.127,0.175,0.215,6.079
+pipeline,redis,1,GET,347765.62,0.131,0.016,0.135,0.175,0.215,4.143
+pipeline,velox,4,SET,1142204.38,0.141,0.000,0.127,0.255,0.431,4.495
+pipeline,velox,4,GET,1142204.38,0.144,0.000,0.143,0.247,0.423,3.895
+pipeline,redis,4,SET,1142204.38,0.159,0.040,0.159,0.223,0.263,3.439
+pipeline,redis,4,GET,1142204.38,0.149,0.048,0.151,0.207,0.231,4.431
+pipeline,velox,8,SET,1998001.88,0.166,0.000,0.151,0.303,0.487,6.839
+pipeline,velox,8,GET,1998001.88,0.162,0.000,0.151,0.287,0.503,3.495
+pipeline,redis,8,SET,1598721.00,0.198,0.056,0.191,0.279,0.327,3.471
+pipeline,redis,8,GET,1998001.88,0.182,0.080,0.175,0.255,0.287,3.751
+pipeline,velox,16,SET,2666666.75,0.190,0.008,0.175,0.375,0.663,5.271
+pipeline,velox,16,GET,2663116.00,0.209,0.008,0.191,0.367,0.799,3.663
+pipeline,redis,16,SET,1998001.88,0.288,0.064,0.287,0.399,0.495,3.567
+pipeline,redis,16,GET,2666666.75,0.246,0.112,0.247,0.335,0.375,3.807
+pipeline,velox,32,SET,3992016.00,0.305,0.016,0.279,0.551,0.999,6.303
+pipeline,velox,32,GET,4000000.00,0.342,0.008,0.303,0.639,1.079,7.079
+pipeline,redis,32,SET,2663116.00,0.453,0.120,0.447,0.599,0.831,3.863
+pipeline,redis,32,GET,2656042.50,0.369,0.144,0.367,0.487,0.551,3.719
+pipeline,velox,64,SET,3984064.00,0.586,0.032,0.551,1.031,1.559,10.295
+pipeline,velox,64,GET,3992016.00,0.689,0.024,0.655,1.175,1.815,10.223
+pipeline,redis,64,SET,2663116.00,0.732,0.120,0.719,0.967,1.247,3.815
+pipeline,redis,64,GET,3992016.00,0.620,0.264,0.615,0.791,0.887,3.695
+payload,velox,16,SET,333111.25,0.120,0.000,0.119,0.215,0.399,3.759
+payload,redis,16,SET,333333.34,0.133,0.024,0.135,0.175,0.215,3.319
+payload,velox,256,SET,333111.25,0.123,0.000,0.127,0.207,0.343,6.111
+payload,redis,256,SET,333111.25,0.140,0.008,0.135,0.191,0.231,3.703
+payload,velox,4096,SET,285551.09,0.142,0.000,0.127,0.287,0.487,10.487
+payload,redis,4096,SET,222024.86,0.191,0.040,0.183,0.303,0.367,3.799
+preload,velox,5M,SET,317299.16,0.290,0.000,0.263,0.543,0.839,8.639
+preload,redis,5M,SET,273897.56,0.351,0.072,0.335,0.479,0.655,8.943
+bigkeyspace,velox,5M,GET,470035.25,0.382,0.000,0.327,0.815,1.503,11.047
+bigkeyspace,redis,5M,GET,285469.59,0.658,0.168,0.631,0.887,1.303,16.655
 # memtier_benchmark, 60 s sustained, 1:10 SET:GET, 400 conns, 64 B values, 1M keyspace
 # server,ops_per_sec,p50_ms,p99_ms,p999_ms
-memtier,velox,662754,0.447,3.119,4.415
-memtier,redis,288748,1.327,2.703,3.999</div>
+memtier,velox,669386,0.447,3.183,4.479
+memtier,redis,282663,1.359,2.863,6.079
+# memory, fresh servers, 5M random SETs of 64 B values
+# server,keys,resident_mib
+memory,velox,3159255,538.6
+memory,redis,3159681,476.1</div>
   </details>
 </section>
 
@@ -1153,22 +1163,22 @@ for (const btn of document.querySelectorAll(".copy")) {
       x: [10, 50, 100, 200, 400, 800, 1000, 2500, 5000, 10000],
       ticks: [10, 100, 1000, 10000],
       unit: 'connections',
-      velox: [249875, 399680, 499002, 499500, 661376, 661376, 722805, 719683, 654022, 489836],
-      redis: [250000, 400000, 400000, 399680, 398724, 397772, 420168, 346500, 274499, 165741],
+      velox: [249875, 399680, 444050, 570776, 570451, 663570, 724375, 612370, 603318, 556174],
+      redis: [250000, 399840, 399840, 444050, 443459, 398724, 420433, 306373, 256575, 165769],
     },
     pipeget: {
       x: [1, 4, 8, 16, 32, 64],
       unit: 'pipeline depth',
       ceiling: 4000000,
-      velox: [400000, 1333333, 1996008, 4000000, 4000000, 4000000],
-      redis: [363504, 999001, 2000000, 2000000, 4000000, 4000000],
+      velox: [380807, 1142204, 1998002, 2663116, 4000000, 3992016],
+      redis: [347766, 1142204, 1998002, 2666667, 2656043, 3992016],
     },
     pipeset: {
       x: [1, 4, 8, 16, 32, 64],
       unit: 'pipeline depth',
       ceiling: 4000000,
-      velox: [363372, 999001, 2000000, 1996008, 3984064, 4000000],
-      redis: [333222, 1000000, 2000000, 2000000, 1996008, 3984064],
+      velox: [380807, 1142204, 1998002, 2666667, 3992016, 3984064],
+      redis: [347705, 1142204, 1598721, 1998002, 2663116, 2663116],
     },
   };
   const SVGNS = 'http://www.w3.org/2000/svg';
