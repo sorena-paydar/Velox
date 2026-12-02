@@ -7,6 +7,7 @@
 //! worker threads.
 
 pub mod keyspace;
+pub mod list;
 pub mod scan;
 pub mod server;
 pub mod string;
@@ -97,6 +98,20 @@ pub static COMMANDS: &[Cmd] = &[
     cmd!("MGET", -2, string::mget),
     cmd!("MSET", -3, string::mset, w),
     cmd!("MSETNX", -3, string::msetnx, w),
+    // --- lists ---
+    cmd!("LPUSH", -3, list::push, w),
+    cmd!("RPUSH", -3, list::push, w),
+    cmd!("LPUSHX", -3, list::push, w),
+    cmd!("RPUSHX", -3, list::push, w),
+    cmd!("LPOP", -2, list::pop, w),
+    cmd!("RPOP", -2, list::pop, w),
+    cmd!("LLEN", 2, list::llen),
+    cmd!("LRANGE", 4, list::lrange),
+    cmd!("LINDEX", 3, list::lindex),
+    cmd!("LSET", 4, list::lset, w),
+    cmd!("LREM", 4, list::lrem, w),
+    cmd!("LTRIM", 4, list::ltrim, w),
+    cmd!("LINSERT", 5, list::linsert, w),
 ];
 
 fn table() -> &'static HashMap<&'static str, &'static Cmd> {
