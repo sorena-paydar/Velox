@@ -1,0 +1,465 @@
+//! End-to-end tests: a real server on a real TCP socket, speaking RESP2.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use velox::config::Config;
+use velox::server::Server;
+
+/// Minimal RESP2 value for assertions.
+#[derive(Debug, Clone, PartialEq)]
+enum Resp {
+    Simple(String),
+    Err(String),
+    Int(i64),
+    Bulk(Vec<u8>),
+    Nil,
+    Array(Vec<Resp>),
+    NilArray,
+}
+
+impl Resp {
+    fn bulk(s: &str) -> Resp {
+        Resp::Bulk(s.as_bytes().to_vec())
+    }
+}
+
+struct Client {
+    socket: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl Client {
+    async fn connect(addr: std::net::SocketAddr) -> Client {
+        Client {
+            socket: TcpStream::connect(addr).await.unwrap(),
+            buf: Vec::new(),
+        }
+    }
+
+    async fn cmd(&mut self, parts: &[&str]) -> Resp {
+        let mut wire = format!("*{}\r\n", parts.len()).into_bytes();
+        for p in parts {
+            wire.extend_from_slice(format!("${}\r\n", p.len()).as_bytes());
+            wire.extend_from_slice(p.as_bytes());
+            wire.extend_from_slice(b"\r\n");
+        }
+        self.socket.write_all(&wire).await.unwrap();
+        self.read_reply().await
+    }
+
+    async fn read_reply(&mut self) -> Resp {
+        loop {
+            if let Some((resp, used)) = try_parse(&self.buf) {
+                self.buf.drain(..used);
+                return resp;
+            }
+            let mut chunk = [0u8; 4096];
+            let n = self.socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "server closed connection while a reply was pending");
+            self.buf.extend_from_slice(&chunk[..n]);
+        }
+    }
+}
+
+fn try_parse(buf: &[u8]) -> Option<(Resp, usize)> {
+    let eol = buf.windows(2).position(|w| w == b"\r\n")?;
+    let line = &buf[1..eol];
+    let after = eol + 2;
+    match buf[0] {
+        b'+' => Some((Resp::Simple(String::from_utf8_lossy(line).into()), after)),
+        b'-' => Some((Resp::Err(String::from_utf8_lossy(line).into()), after)),
+        b':' => Some((
+            Resp::Int(std::str::from_utf8(line).ok()?.parse().ok()?),
+            after,
+        )),
+        b'$' => {
+            let len: i64 = std::str::from_utf8(line).ok()?.parse().ok()?;
+            if len < 0 {
+                return Some((Resp::Nil, after));
+            }
+            let len = len as usize;
+            if buf.len() < after + len + 2 {
+                return None;
+            }
+            Some((
+                Resp::Bulk(buf[after..after + len].to_vec()),
+                after + len + 2,
+            ))
+        }
+        b'*' => {
+            let n: i64 = std::str::from_utf8(line).ok()?.parse().ok()?;
+            if n < 0 {
+                return Some((Resp::NilArray, after));
+            }
+            let mut items = Vec::with_capacity(n as usize);
+            let mut pos = after;
+            for _ in 0..n {
+                let (item, used) = try_parse(&buf[pos..])?;
+                items.push(item);
+                pos += used;
+            }
+            Some((Resp::Array(items), pos))
+        }
+        _ => panic!("unexpected reply byte: {}", buf[0] as char),
+    }
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("velox-test-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Boot a server on an ephemeral port; returns its address.
+async fn boot(cfg: Config) -> std::net::SocketAddr {
+    let server = Arc::new(Server::bootstrap(cfg).unwrap());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(server.serve(listener));
+    addr
+}
+
+async fn boot_default(tag: &str) -> std::net::SocketAddr {
+    boot(Config {
+        dir: temp_dir(tag),
+        ..Config::default()
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strings_and_expiry() {
+    let addr = boot_default("strings").await;
+    let mut c = Client::connect(addr).await;
+
+    assert_eq!(c.cmd(&["PING"]).await, Resp::Simple("PONG".into()));
+    assert_eq!(
+        c.cmd(&["SET", "name", "velox"]).await,
+        Resp::Simple("OK".into())
+    );
+    assert_eq!(c.cmd(&["GET", "name"]).await, Resp::bulk("velox"));
+    assert_eq!(c.cmd(&["APPEND", "name", "!"]).await, Resp::Int(6));
+    assert_eq!(c.cmd(&["STRLEN", "name"]).await, Resp::Int(6));
+    assert_eq!(
+        c.cmd(&["GETRANGE", "name", "0", "-2"]).await,
+        Resp::bulk("velox")
+    );
+
+    assert_eq!(c.cmd(&["INCR", "n"]).await, Resp::Int(1));
+    assert_eq!(c.cmd(&["INCRBY", "n", "41"]).await, Resp::Int(42));
+    assert_eq!(c.cmd(&["DECR", "n"]).await, Resp::Int(41));
+    assert!(matches!(c.cmd(&["INCR", "name"]).await, Resp::Err(_)));
+
+    // SET options
+    assert_eq!(c.cmd(&["SET", "name", "x", "NX"]).await, Resp::Nil);
+    assert_eq!(c.cmd(&["SET", "nope", "x", "XX"]).await, Resp::Nil);
+    assert_eq!(
+        c.cmd(&["SET", "name", "new", "XX", "GET"]).await,
+        Resp::bulk("velox!")
+    );
+
+    // TTL
+    assert_eq!(
+        c.cmd(&["SET", "tmp", "1", "PX", "80"]).await,
+        Resp::Simple("OK".into())
+    );
+    assert_eq!(c.cmd(&["EXISTS", "tmp"]).await, Resp::Int(1));
+    let ttl = c.cmd(&["PTTL", "tmp"]).await;
+    match ttl {
+        Resp::Int(ms) => assert!((1..=80).contains(&ms), "PTTL was {ms}"),
+        other => panic!("unexpected PTTL reply: {other:?}"),
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    assert_eq!(c.cmd(&["GET", "tmp"]).await, Resp::Nil);
+    assert_eq!(c.cmd(&["TTL", "tmp"]).await, Resp::Int(-2));
+
+    assert_eq!(c.cmd(&["EXPIRE", "name", "100"]).await, Resp::Int(1));
+    assert_eq!(c.cmd(&["PERSIST", "name"]).await, Resp::Int(1));
+    assert_eq!(c.cmd(&["TTL", "name"]).await, Resp::Int(-1));
+
+    // Wrong type
+    assert_eq!(c.cmd(&["LPUSH", "mylist", "a"]).await, Resp::Int(1));
+    match c.cmd(&["GET", "mylist"]).await {
+        Resp::Err(e) => assert!(e.starts_with("WRONGTYPE")),
+        other => panic!("expected WRONGTYPE, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lists() {
+    let addr = boot_default("lists").await;
+    let mut c = Client::connect(addr).await;
+
+    assert_eq!(c.cmd(&["RPUSH", "l", "a", "b", "c"]).await, Resp::Int(3));
+    assert_eq!(c.cmd(&["LPUSH", "l", "z"]).await, Resp::Int(4));
+    assert_eq!(
+        c.cmd(&["LRANGE", "l", "0", "-1"]).await,
+        Resp::Array(vec![
+            Resp::bulk("z"),
+            Resp::bulk("a"),
+            Resp::bulk("b"),
+            Resp::bulk("c")
+        ])
+    );
+    assert_eq!(c.cmd(&["LINDEX", "l", "-1"]).await, Resp::bulk("c"));
+    assert_eq!(c.cmd(&["LPOP", "l"]).await, Resp::bulk("z"));
+    assert_eq!(
+        c.cmd(&["RPOP", "l", "2"]).await,
+        Resp::Array(vec![Resp::bulk("c"), Resp::bulk("b")])
+    );
+    assert_eq!(c.cmd(&["LLEN", "l"]).await, Resp::Int(1));
+    assert_eq!(c.cmd(&["LPUSHX", "nosuch", "v"]).await, Resp::Int(0));
+
+    assert_eq!(
+        c.cmd(&["RPUSH", "l2", "1", "2", "1", "3", "1"]).await,
+        Resp::Int(5)
+    );
+    assert_eq!(c.cmd(&["LREM", "l2", "2", "1"]).await, Resp::Int(2));
+    assert_eq!(
+        c.cmd(&["LRANGE", "l2", "0", "-1"]).await,
+        Resp::Array(vec![Resp::bulk("2"), Resp::bulk("3"), Resp::bulk("1")])
+    );
+    assert_eq!(
+        c.cmd(&["LSET", "l2", "0", "9"]).await,
+        Resp::Simple("OK".into())
+    );
+    assert_eq!(
+        c.cmd(&["LINSERT", "l2", "BEFORE", "3", "x"]).await,
+        Resp::Int(4)
+    );
+    assert_eq!(
+        c.cmd(&["LTRIM", "l2", "1", "2"]).await,
+        Resp::Simple("OK".into())
+    );
+    assert_eq!(
+        c.cmd(&["LRANGE", "l2", "0", "-1"]).await,
+        Resp::Array(vec![Resp::bulk("x"), Resp::bulk("3")])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hashes() {
+    let addr = boot_default("hashes").await;
+    let mut c = Client::connect(addr).await;
+
+    assert_eq!(
+        c.cmd(&["HSET", "h", "a", "1", "b", "2"]).await,
+        Resp::Int(2)
+    );
+    assert_eq!(c.cmd(&["HSET", "h", "a", "10"]).await, Resp::Int(0));
+    assert_eq!(c.cmd(&["HGET", "h", "a"]).await, Resp::bulk("10"));
+    assert_eq!(c.cmd(&["HLEN", "h"]).await, Resp::Int(2));
+    assert_eq!(c.cmd(&["HEXISTS", "h", "b"]).await, Resp::Int(1));
+    assert_eq!(c.cmd(&["HSETNX", "h", "b", "x"]).await, Resp::Int(0));
+    assert_eq!(c.cmd(&["HINCRBY", "h", "a", "5"]).await, Resp::Int(15));
+    assert_eq!(
+        c.cmd(&["HMGET", "h", "a", "nope"]).await,
+        Resp::Array(vec![Resp::bulk("15"), Resp::Nil])
+    );
+    assert_eq!(c.cmd(&["HDEL", "h", "a", "b"]).await, Resp::Int(2));
+    assert_eq!(c.cmd(&["EXISTS", "h"]).await, Resp::Int(0)); // empty hash reaped
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sets_and_zsets() {
+    let addr = boot_default("sets").await;
+    let mut c = Client::connect(addr).await;
+
+    assert_eq!(c.cmd(&["SADD", "s1", "a", "b", "c"]).await, Resp::Int(3));
+    assert_eq!(c.cmd(&["SADD", "s2", "b", "c", "d"]).await, Resp::Int(3));
+    assert_eq!(c.cmd(&["SCARD", "s1"]).await, Resp::Int(3));
+    assert_eq!(c.cmd(&["SISMEMBER", "s1", "a"]).await, Resp::Int(1));
+    assert_eq!(c.cmd(&["SINTERCARD", "2", "s1", "s2"]).await, Resp::Int(2));
+    assert_eq!(
+        c.cmd(&["SINTERSTORE", "dst", "s1", "s2"]).await,
+        Resp::Int(2)
+    );
+    assert_eq!(c.cmd(&["SMOVE", "s1", "s2", "a"]).await, Resp::Int(1));
+    assert_eq!(c.cmd(&["SISMEMBER", "s2", "a"]).await, Resp::Int(1));
+    assert_eq!(c.cmd(&["SISMEMBER", "s1", "a"]).await, Resp::Int(0));
+    match c.cmd(&["SPOP", "s2"]).await {
+        Resp::Bulk(_) => {}
+        other => panic!("SPOP should return a member, got {other:?}"),
+    }
+
+    assert_eq!(
+        c.cmd(&["ZADD", "z", "1", "one", "2", "two", "3", "three"])
+            .await,
+        Resp::Int(3)
+    );
+    assert_eq!(c.cmd(&["ZCARD", "z"]).await, Resp::Int(3));
+    assert_eq!(c.cmd(&["ZSCORE", "z", "two"]).await, Resp::bulk("2"));
+    assert_eq!(c.cmd(&["ZRANK", "z", "three"]).await, Resp::Int(2));
+    assert_eq!(c.cmd(&["ZREVRANK", "z", "three"]).await, Resp::Int(0));
+    assert_eq!(
+        c.cmd(&["ZRANGE", "z", "0", "-1"]).await,
+        Resp::Array(vec![
+            Resp::bulk("one"),
+            Resp::bulk("two"),
+            Resp::bulk("three")
+        ])
+    );
+    assert_eq!(
+        c.cmd(&["ZRANGEBYSCORE", "z", "(1", "+inf"]).await,
+        Resp::Array(vec![Resp::bulk("two"), Resp::bulk("three")])
+    );
+    assert_eq!(c.cmd(&["ZCOUNT", "z", "1", "2"]).await, Resp::Int(2));
+    assert_eq!(
+        c.cmd(&["ZINCRBY", "z", "10", "one"]).await,
+        Resp::bulk("11")
+    );
+    assert_eq!(
+        c.cmd(&["ZPOPMAX", "z"]).await,
+        Resp::Array(vec![Resp::bulk("one"), Resp::bulk("11")])
+    );
+    assert_eq!(c.cmd(&["ZREM", "z", "two", "three"]).await, Resp::Int(2));
+    assert_eq!(c.cmd(&["EXISTS", "z"]).await, Resp::Int(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn scan_walks_whole_keyspace() {
+    let addr = boot_default("scan").await;
+    let mut c = Client::connect(addr).await;
+
+    for i in 0..500 {
+        c.cmd(&["SET", &format!("key:{i}"), "v"]).await;
+    }
+    let mut cursor = "0".to_string();
+    let mut seen = std::collections::HashSet::new();
+    loop {
+        let reply = c
+            .cmd(&["SCAN", &cursor, "MATCH", "key:*", "COUNT", "37"])
+            .await;
+        let Resp::Array(items) = reply else {
+            panic!("bad SCAN reply")
+        };
+        let Resp::Bulk(next) = &items[0] else {
+            panic!("bad cursor")
+        };
+        let Resp::Array(keys) = &items[1] else {
+            panic!("bad key list")
+        };
+        for k in keys {
+            let Resp::Bulk(k) = k else { panic!() };
+            seen.insert(k.clone());
+        }
+        cursor = String::from_utf8(next.clone()).unwrap();
+        if cursor == "0" {
+            break;
+        }
+    }
+    assert_eq!(seen.len(), 500, "SCAN must visit every stable key exactly");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pipelining_and_concurrency() {
+    let addr = boot_default("pipe").await;
+
+    // Pipelining: many commands in one write.
+    let mut c = Client::connect(addr).await;
+    let mut wire = Vec::new();
+    for i in 0..100 {
+        wire.extend_from_slice(
+            format!("*3\r\n$3\r\nSET\r\n$4\r\np{i:03}\r\n$1\r\nx\r\n").as_bytes(),
+        );
+    }
+    c.socket.write_all(&wire).await.unwrap();
+    for _ in 0..100 {
+        assert_eq!(c.read_reply().await, Resp::Simple("OK".into()));
+    }
+
+    // Concurrency: parallel clients hammering disjoint counters, then a
+    // shared one.
+    let mut handles = Vec::new();
+    for t in 0..8 {
+        handles.push(tokio::spawn(async move {
+            let mut c = Client::connect(addr).await;
+            for _ in 0..200 {
+                c.cmd(&["INCR", &format!("ctr:{t}")]).await;
+                c.cmd(&["INCR", "ctr:shared"]).await;
+            }
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+    let mut c = Client::connect(addr).await;
+    assert_eq!(c.cmd(&["GET", "ctr:shared"]).await, Resp::bulk("1600"));
+    for t in 0..8 {
+        assert_eq!(
+            c.cmd(&["GET", &format!("ctr:{t}")]).await,
+            Resp::bulk("200")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rdb_snapshot_survives_restart() {
+    let dir = temp_dir("rdb");
+    let addr = boot(Config {
+        dir: dir.clone(),
+        ..Config::default()
+    })
+    .await;
+    let mut c = Client::connect(addr).await;
+
+    c.cmd(&["SET", "k", "v"]).await;
+    c.cmd(&["RPUSH", "l", "a", "b"]).await;
+    c.cmd(&["ZADD", "z", "1.5", "m"]).await;
+    c.cmd(&["SET", "ephemeral", "x", "PX", "50"]).await;
+    assert_eq!(c.cmd(&["SAVE"]).await, Resp::Simple("OK".into()));
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // "Restart": a second server over the same directory.
+    let addr2 = boot(Config {
+        dir,
+        ..Config::default()
+    })
+    .await;
+    let mut c2 = Client::connect(addr2).await;
+    assert_eq!(c2.cmd(&["GET", "k"]).await, Resp::bulk("v"));
+    assert_eq!(
+        c2.cmd(&["LRANGE", "l", "0", "-1"]).await,
+        Resp::Array(vec![Resp::bulk("a"), Resp::bulk("b")])
+    );
+    assert_eq!(c2.cmd(&["ZSCORE", "z", "m"]).await, Resp::bulk("1.5"));
+    assert_eq!(c2.cmd(&["EXISTS", "ephemeral"]).await, Resp::Int(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn aof_replay_restores_state() {
+    let dir = temp_dir("aof");
+    let cfg = Config {
+        dir: dir.clone(),
+        appendonly: true,
+        ..Config::default()
+    };
+    let addr = boot(cfg).await;
+    let mut c = Client::connect(addr).await;
+
+    c.cmd(&["SET", "a", "1"]).await;
+    c.cmd(&["INCR", "a"]).await;
+    c.cmd(&["SADD", "s", "x", "y"]).await;
+    c.cmd(&["SPOP", "s"]).await; // nondeterministic: propagated as SREM
+    c.cmd(&["EXPIRE", "a", "10000"]).await; // propagated as PEXPIREAT
+
+    // The AOF fsync policy is everysec; give the writer time to flush.
+    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+
+    let cfg2 = Config {
+        dir,
+        appendonly: true,
+        ..Config::default()
+    };
+    let addr2 = boot(cfg2).await;
+    let mut c2 = Client::connect(addr2).await;
+    assert_eq!(c2.cmd(&["GET", "a"]).await, Resp::bulk("2"));
+    assert_eq!(c2.cmd(&["SCARD", "s"]).await, Resp::Int(1));
+    match c2.cmd(&["TTL", "a"]).await {
+        Resp::Int(ttl) => assert!(ttl > 9000, "TTL should survive replay, got {ttl}"),
+        other => panic!("unexpected TTL reply: {other:?}"),
+    }
+}
