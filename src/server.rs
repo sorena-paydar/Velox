@@ -1,4 +1,4 @@
-//! The network server: accept loop and per-connection tasks.
+//! The network server: accept loop, per-connection tasks, and the TTL sweeper.
 //!
 //! Velox runs on tokio's multi-threaded runtime: every connection is a task,
 //! tasks are scheduled across one worker thread per core, and commands from
@@ -7,7 +7,7 @@
 
 use crate::cmd::{self, Ctx};
 use crate::config::Config;
-use crate::persist::rdb;
+use crate::persist::{aof, rdb};
 use crate::resp::{parse_command, Reply};
 use crate::store::{Store, N_SHARDS};
 use std::sync::Arc;
@@ -18,16 +18,31 @@ use tokio::net::{TcpListener, TcpStream};
 pub struct Server {
     pub store: Arc<Store>,
     pub cfg: Config,
+    pub aof_tx: Option<aof::AofSender>,
 }
 
 impl Server {
+    /// Load persisted state, start background tasks, and return the server.
     pub fn bootstrap(cfg: Config) -> std::io::Result<Server> {
         let store = Arc::new(Store::new());
 
-        let n = rdb::load(&store, &rdb::rdb_path(&cfg.dir))?;
-        if n > 0 {
-            println!("[velox] snapshot loaded: {n} keys");
+        // Prefer the AOF when append-only mode is on (it is the more complete
+        // log); otherwise fall back to the snapshot.
+        if cfg.appendonly && aof::aof_path(&cfg.dir).exists() {
+            let n = aof::replay(&store, &cfg.dir)?;
+            println!("[velox] AOF replayed: {n} commands");
+        } else {
+            let n = rdb::load(&store, &rdb::rdb_path(&cfg.dir))?;
+            if n > 0 {
+                println!("[velox] snapshot loaded: {n} keys");
+            }
         }
+
+        let aof_tx = if cfg.appendonly {
+            Some(aof::start_writer(aof::aof_path(&cfg.dir))?)
+        } else {
+            None
+        };
 
         // Active TTL sweeper: a few shards every tick, full cycle ~1.6 s.
         let sweeper_store = Arc::clone(&store);
@@ -42,7 +57,7 @@ impl Server {
             }
         });
 
-        Ok(Server { store, cfg })
+        Ok(Server { store, cfg, aof_tx })
     }
 
     pub async fn run(self: Arc<Self>) -> std::io::Result<()> {
@@ -75,14 +90,25 @@ impl Server {
         }
     }
 
-    /// Run one command.
+    /// Run one command and handle AOF propagation.
     pub fn execute(&self, args: &Vec<Vec<u8>>) -> Reply {
         let mut ctx = Ctx {
             store: &self.store,
             dir: &self.cfg.dir,
             prop_override: None,
         };
-        let (reply, _spec) = cmd::dispatch(&mut ctx, args);
+        let (reply, spec) = cmd::dispatch(&mut ctx, args);
+        if let (Some(tx), Some(spec)) = (&self.aof_tx, spec) {
+            if spec.write && !reply.is_err() {
+                let commands = match ctx.prop_override.take() {
+                    Some(over) => over,
+                    None => cmd::rewrite_for_aof(spec.name, args),
+                };
+                for c in commands {
+                    let _ = tx.send(c);
+                }
+            }
+        }
         reply
     }
 }

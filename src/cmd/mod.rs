@@ -2,9 +2,9 @@
 //!
 //! Every command is a plain synchronous function over the sharded store; the
 //! dispatcher looks the name up in a static table, checks arity, and runs it.
-//! Handlers never await and never hold a shard lock across an await, so
-//! commands from different connections execute in parallel on the runtime's
-//! worker threads.
+//! Handlers never await and never hold a shard lock across I/O, so commands
+//! from different connections execute in parallel on the runtime's worker
+//! threads.
 
 pub mod hash;
 pub mod keyspace;
@@ -24,10 +24,10 @@ use std::sync::{Arc, OnceLock};
 /// Per-command execution context.
 pub struct Ctx<'a> {
     pub store: &'a Arc<Store>,
-    /// Directory holding persistence files.
+    /// Directory holding persistence files (for SAVE/BGSAVE).
     pub dir: &'a Path,
     /// A write handler may set this to replace what gets propagated to the
-    /// AOF (e.g. a nondeterministic command propagates its actual effect).
+    /// AOF (e.g. SPOP propagates the deterministic SREM of what it popped).
     pub prop_override: Option<Vec<Args>>,
 }
 
@@ -177,7 +177,7 @@ pub fn lookup(name: &str) -> Option<&'static Cmd> {
 }
 
 /// Run one command. Returns the reply plus the command spec (when known), so
-/// the caller can act on command metadata.
+/// the caller can decide on AOF propagation.
 pub fn dispatch(ctx: &mut Ctx, args: &Args) -> (Reply, Option<&'static Cmd>) {
     if args.is_empty() {
         return (Reply::err("ERR empty command"), None);
@@ -220,4 +220,73 @@ pub fn write_key<T>(store: &Store, key: &[u8], f: impl FnOnce(&mut Shard, u64) -
     let now = now_ms();
     let mut shard = store.shard_for(key).write();
     f(&mut shard, now)
+}
+
+/// Rewrite a successful write command into the form that should land in the
+/// AOF: relative TTLs become absolute `PEXPIREAT`s so a replay hours later
+/// restores the same deadlines.
+pub fn rewrite_for_aof(name: &str, args: &Args) -> Vec<Args> {
+    let now = now_ms() as i64;
+    let to_ms = |v: &[u8], mult: i64, base: i64| -> Option<Vec<u8>> {
+        let n = crate::resp::parse_i64(v)?;
+        Some((base + n.saturating_mul(mult)).to_string().into_bytes())
+    };
+    match name {
+        "EXPIRE" | "PEXPIRE" | "EXPIREAT" | "PEXPIREAT" if args.len() == 3 => {
+            let (mult, base) = match name {
+                "EXPIRE" => (1000, now),
+                "PEXPIRE" => (1, now),
+                "EXPIREAT" => (1000, 0),
+                _ => (1, 0),
+            };
+            match to_ms(&args[2], mult, base) {
+                Some(at) => vec![vec![b"PEXPIREAT".to_vec(), args[1].clone(), at]],
+                None => vec![args.clone()],
+            }
+        }
+        "SETEX" | "PSETEX" if args.len() == 4 => {
+            let mult = if name == "SETEX" { 1000 } else { 1 };
+            match to_ms(&args[2], mult, now) {
+                Some(at) => vec![vec![
+                    b"SET".to_vec(),
+                    args[1].clone(),
+                    args[3].clone(),
+                    b"PXAT".to_vec(),
+                    at,
+                ]],
+                None => vec![args.clone()],
+            }
+        }
+        "SET" => {
+            // Rewrite EX/PX/EXAT into absolute PXAT; drop NX/XX/GET (they
+            // already took effect) so the replay is unconditional.
+            let mut out = vec![args[0].clone(), args[1].clone(), args[2].clone()];
+            let mut i = 3;
+            while i < args.len() {
+                let opt = String::from_utf8_lossy(&args[i]).to_ascii_uppercase();
+                match opt.as_str() {
+                    "EX" | "PX" | "EXAT" | "PXAT" if i + 1 < args.len() => {
+                        let (mult, base) = match opt.as_str() {
+                            "EX" => (1000, now),
+                            "PX" => (1, now),
+                            "EXAT" => (1000, 0),
+                            _ => (1, 0),
+                        };
+                        if let Some(at) = to_ms(&args[i + 1], mult, base) {
+                            out.push(b"PXAT".to_vec());
+                            out.push(at);
+                        }
+                        i += 2;
+                    }
+                    "KEEPTTL" => {
+                        out.push(b"KEEPTTL".to_vec());
+                        i += 1;
+                    }
+                    _ => i += 1, // NX / XX / GET: drop
+                }
+            }
+            vec![out]
+        }
+        _ => vec![args.clone()],
+    }
 }
