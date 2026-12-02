@@ -88,16 +88,19 @@ a shared counter), SCAN completeness, snapshot restore, and AOF replay.
 
 ## Benchmarks
 
-A 42-point sweep with `redis-benchmark` against Redis 7.4.12, both in Linux
+A 54-point sweep with `redis-benchmark` and `memtier_benchmark` against Redis 7.4.12, both in Linux
 containers on the same 10-CPU Docker VM (Apple M5), persistence disabled on
 both, load generator in the same Docker network. Headlines:
 
-| Workload                           | Velox       | Redis 7.4   |
-| ---------------------------------- | ----------- | ----------- |
-| GET, 400–800 conns, no pipeline    | ~661k req/s | ~399k req/s |
-| &nbsp;&nbsp;&nbsp;p50 at 800 conns | 0.56 ms     | 1.65 ms     |
-| GET, pipeline 16                   | ~4.0M req/s | ~2.0M req/s |
-| SET, pipeline 32                   | ~4.0M req/s | ~2.0M req/s |
+| Workload                                  | Velox       | Redis 7.4   |
+| ----------------------------------------- | ----------- | ----------- |
+| Sustained 60 s mixed (memtier, 400 conns) | 663k ops/s  | 289k ops/s  |
+| GET, 10,000 connections                   | 490k req/s  | 166k req/s  |
+| &nbsp;&nbsp;&nbsp;p50 at 10,000 conns     | 10.4 ms     | 59.0 ms     |
+| GET, peak (1,000 conns)                   | 723k req/s  | 420k req/s  |
+| GET across a 3.2M-key dataset             | 444k req/s  | 266k req/s  |
+| GET, pipeline 16                          | ~4.0M req/s | ~2.0M req/s |
+| Memory for 3.2M keys (Redis wins)         | 839 MiB     | 478 MiB     |
 
 Redis saturates one core at 50 connections and plateaus; Velox keeps scaling.
 Stated honestly: at light load Redis has tighter p95/p99 tails while Velox

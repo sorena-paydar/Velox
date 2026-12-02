@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="Velox: a multi-threaded, Redis-compatible key-value store written in Rust. RESP2 wire protocol, 103 commands, benchmarked against Redis 7.4.">
+<meta name="description" content="Velox: a multi-threaded, Redis-compatible key-value store written in Rust. 103 commands, benchmarked against Redis 7.4 up to 10,000 connections.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%230d1219'/><text x='50' y='76' font-size='78' font-family='monospace' font-weight='bold' text-anchor='middle' fill='%23e06a33'>V</text></svg>">
 <title>Velox</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;700;900&family=JetBrains+Mono:wght@400;600&display=swap">
@@ -256,7 +256,7 @@
     one worker per core. Velox is Latin for “swift”.</p>
   <div class="hero-row">
     <div class="stats" role="list" aria-label="Headline numbers">
-      <div class="stat" role="listitem"><div class="n">1.66×</div><div class="l">peak GET throughput vs Redis 7</div></div>
+      <div class="stat" role="listitem"><div class="n">2.3×</div><div class="l">sustained throughput vs Redis 7 (60 s mixed)</div></div>
       <div class="stat" role="listitem"><div class="n">4.0<small>M</small></div><div class="l">GET/s at pipeline depth 16</div></div>
       <div class="stat" role="listitem"><div class="n">101</div><div class="l">Redis commands implemented</div></div>
       <div class="stat" role="listitem"><div class="n">0</div><div class="l">unsafe blocks in the tree</div></div>
@@ -643,16 +643,18 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
 <section class="view" data-view="benchmarks" aria-label="Benchmarks" hidden>
   <p class="kicker">benchmarks</p>
   <h2>Measured against Redis 7.4</h2>
-  <p class="lede">A 42-point sweep with <code>redis-benchmark</code> — connection counts from 10
-    to 800, pipeline depths from 1 to 64, payloads from 16 B to 4 KB — run in one session,
-    Velox and Redis in Linux containers on the same host, persistence disabled on both.
-    Full data, versions, and reproduction commands are at the bottom.</p>
+  <p class="lede">A 54-point sweep with <code>redis-benchmark</code> and
+    <code>memtier_benchmark</code> — connection counts from 10 to 10,000, pipeline depths
+    from 1 to 64, payloads from 16 B to 4 KB, a 60-second sustained mixed workload, and a
+    3.2-million-key dataset — run in one session, Velox and Redis in Linux containers on the
+    same host, persistence disabled on both. Full data, versions, and reproduction commands
+    are at the bottom.</p>
 
   <div class="stats" style="max-width: 880px; margin-bottom: 36px" role="list" aria-label="Benchmark headlines">
-    <div class="stat" role="listitem"><div class="n">1.66×</div><div class="l">peak GET throughput — 661k vs 399k req/s</div></div>
-    <div class="stat" role="listitem"><div class="n">2×</div><div class="l">pipelined GET at depth 16 — 4.0M vs 2.0M req/s</div></div>
-    <div class="stat" role="listitem"><div class="n">−66%</div><div class="l">median latency at 800 connections — 0.56 vs 1.65 ms</div></div>
-    <div class="stat" role="listitem"><div class="n">50</div><div class="l">connections at which Redis stops scaling; Velox continues</div></div>
+    <div class="stat" role="listitem"><div class="n">2.3×</div><div class="l">sustained mixed-workload throughput — 60 s, 663k vs 289k ops/s</div></div>
+    <div class="stat" role="listitem"><div class="n">2.96×</div><div class="l">GET throughput at 10,000 connections — 490k vs 166k req/s</div></div>
+    <div class="stat" role="listitem"><div class="n">723<small>k</small></div><div class="l">peak GET req/s — Redis peaks at 420k</div></div>
+    <div class="stat" role="listitem"><div class="n">5.7×</div><div class="l">lower median latency at 10k connections — 10.4 vs 59.0 ms</div></div>
   </div>
 
   <div class="legend" aria-hidden="true">
@@ -663,12 +665,13 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
   <div class="bench-grid" style="grid-template-columns: repeat(auto-fit, minmax(340px, 1fr))">
     <div class="bench">
       <h3>Throughput vs connections</h3>
-      <p class="cond">GET · no pipelining · 500k requests per point · log-scaled x</p>
+      <p class="cond">GET · no pipelining · 10 to 10,000 connections · log-scaled x</p>
       <div class="linechart" id="chart-conns" data-chart="conns"></div>
-      <p class="note">This is the multi-threading story in one picture: Redis saturates one
-        core at 50 connections and holds ~400k req/s; Velox keeps absorbing load to
-        661k req/s. At 10 connections the two are identical — round-trip-bound, not
-        CPU-bound.</p>
+      <p class="note">The multi-threading story in one picture: Redis saturates one core at
+        50 connections (~400k req/s), then degrades as connection overhead mounts — down to
+        166k req/s at 10,000 connections. Velox keeps absorbing load to a 723k peak and
+        still serves 490k req/s at 10,000 connections. At 10 connections the two are
+        identical — round-trip-bound, not CPU-bound.</p>
     </div>
 
     <div class="bench">
@@ -745,6 +748,76 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
     </div>
 
     <div class="bench">
+      <h3>Sustained mixed workload — 60 seconds</h3>
+      <p class="cond">memtier_benchmark · 1:10 SET:GET · 400 connections · 64 B values · 1M keyspace</p>
+      <div class="table-wrap" style="margin-top: 8px">
+        <table>
+          <thead><tr><th></th><th class="num">ops/s</th><th class="num">p50 ms</th><th class="num">p99 ms</th><th class="num">p99.9 ms</th></tr></thead>
+          <tbody>
+            <tr><td><span class="chip" style="background: var(--velox)"></span>Velox</td><td class="num">662,754</td><td class="num">0.45</td><td class="num">3.12</td><td class="num">4.42</td></tr>
+            <tr><td><span class="chip" style="background: var(--redis)"></span>Redis</td><td class="num">288,748</td><td class="num">1.33</td><td class="num">2.70</td><td class="num">4.00</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="delta">2.3× throughput at one-third the median latency</p>
+      <p class="note">A full minute of continuous reads and writes, not a burst. Velox holds
+        663k ops/s for the duration; the one metric Redis keeps is a slightly tighter p99 —
+        consistent with the tail pattern seen at moderate load.</p>
+    </div>
+
+    <div class="bench">
+      <h3>Latency at extreme concurrency — GET, ms</h3>
+      <p class="cond">2M requests per point · values beyond the earlier table</p>
+      <div class="table-wrap" style="margin-top: 8px">
+        <table>
+          <thead><tr><th>Connections</th><th></th><th class="num">p50</th><th class="num">p99</th><th class="num">req/s</th></tr></thead>
+          <tbody>
+            <tr><td rowspan="2" class="num">1,000</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">0.68</td><td class="num">3.7</td><td class="num">722,805</td></tr>
+            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">2.13</td><td class="num">4.4</td><td class="num">420,168</td></tr>
+            <tr><td rowspan="2" class="num">2,500</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">1.74</td><td class="num">7.9</td><td class="num">719,683</td></tr>
+            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">6.79</td><td class="num">13.3</td><td class="num">346,500</td></tr>
+            <tr><td rowspan="2" class="num">5,000</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">4.06</td><td class="num">15.4</td><td class="num">654,022</td></tr>
+            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">17.22</td><td class="num">33.1</td><td class="num">274,499</td></tr>
+            <tr><td rowspan="2" class="num">10,000</td><td><span class="chip" style="background: var(--velox)"></span></td><td class="num">10.36</td><td class="num">41.8</td><td class="num">489,836</td></tr>
+            <tr><td><span class="chip" style="background: var(--redis)"></span></td><td class="num">59.04</td><td class="num">77.3</td><td class="num">165,741</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">Past 1,000 connections the gap widens every step: at 10,000 connections
+        Velox is ~3× the throughput at a 5.7× lower median. This is where one event loop on
+        one core runs out of road.</p>
+    </div>
+
+    <div class="bench">
+      <h3>3.2-million-key dataset</h3>
+      <p class="cond">5M random SETs (64 B values) → 3.2M distinct keys · then GET across all of them</p>
+      <div class="bars" style="margin-top: 6px">
+        <p class="cond" style="margin: 0">GET throughput, 200 conns (req/s)</p>
+        <div class="bar-row" title="Velox: 444,050 req/s across 3.2M keys">
+          <span class="who">VELOX</span>
+          <div class="track"><div class="fill v" style="width: 80%"></div></div><span class="val">444k req/s</span>
+        </div>
+        <div class="bar-row" title="Redis 7.4: 266,418 req/s across 3.2M keys">
+          <span class="who">REDIS</span>
+          <div class="track"><div class="fill r" style="width: 48%"></div></div><span class="val">266k req/s</span>
+        </div>
+        <p class="cond" style="margin: 8px 0 0">resident memory — lower is better</p>
+        <div class="bar-row" title="Velox: 839 MiB for 3.17M keys (~265 B/key)">
+          <span class="who">VELOX</span>
+          <div class="track"><div class="fill v" style="width: 80%"></div></div><span class="val">839 MiB</span>
+        </div>
+        <div class="bar-row" title="Redis 7.4: 478 MiB for 3.16M keys (~151 B/key)">
+          <span class="who">REDIS</span>
+          <div class="track"><div class="fill r" style="width: 46%"></div></div><span class="val">478 MiB</span>
+        </div>
+      </div>
+      <p class="note">Throughput holds up when the dataset outgrows CPU caches: 1.67× on reads
+        across millions of keys. Memory is where Redis wins today: ~151 bytes/key to Velox's
+        ~265 — decades of allocator tuning Velox hasn't done yet. If your dataset is huge and
+        memory-bound, weigh this.</p>
+    </div>
+
+    <div class="bench">
       <h3>Methodology</h3>
       <div class="table-wrap" style="margin-top: 8px">
         <table>
@@ -752,7 +825,8 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
             <tr><td>Velox</td><td class="num">commit 5c9c83d · release build</td></tr>
             <tr><td>Redis</td><td class="num">7.4.12 · jemalloc 5.3.0 · official image</td></tr>
             <tr><td>Host</td><td class="num">Apple M5 · 10-CPU linux/arm64 Docker VM</td></tr>
-            <tr><td>Load generator</td><td class="num">redis-benchmark · 8 threads · −r 100000</td></tr>
+            <tr><td>Load generators</td><td class="num">redis-benchmark (8 threads) · memtier_benchmark 2.6.1</td></tr>
+            <tr><td>File descriptors</td><td class="num">nofile=1048576 on servers and generators</td></tr>
             <tr><td>Persistence</td><td class="num">disabled on both servers</td></tr>
             <tr><td>Network</td><td class="num">shared Docker bridge, same host</td></tr>
             <tr><td>Date</td><td class="num">2 Dec 2026, one session</td></tr>
@@ -830,7 +904,23 @@ payload,redis,16,SET,333333.34,0.127,0.008,0.127,0.175,0.215,4.375
 payload,velox,256,SET,399680.25,0.116,0.000,0.119,0.199,0.367,4.743
 payload,redis,256,SET,285551.09,0.145,0.008,0.135,0.215,0.335,3.303
 payload,velox,4096,SET,285388.12,0.140,0.000,0.127,0.287,0.471,7.679
-payload,redis,4096,SET,250000.00,0.176,0.008,0.167,0.271,0.351,6.375</div>
+payload,redis,4096,SET,250000.00,0.176,0.008,0.167,0.271,0.351,6.375
+hiconn,velox,1000,GET,722804.50,0.960,0.000,0.679,2.511,3.735,12.327
+hiconn,redis,1000,GET,420168.06,2.271,0.240,2.127,3.087,4.415,25.551
+hiconn,velox,2500,GET,719683.31,2.295,0.000,1.735,5.663,7.927,25.247
+hiconn,redis,2500,GET,346500.34,7.092,4.384,6.791,8.647,13.271,57.631
+hiconn,velox,5000,GET,654022.19,4.927,0.008,4.055,11.831,15.399,32.079
+hiconn,redis,5000,GET,274499.06,17.990,7.032,17.215,21.663,33.087,70.015
+hiconn,velox,10000,GET,489835.88,12.424,0.008,10.359,28.015,41.791,99.583
+hiconn,redis,10000,GET,165741.27,59.135,17.376,59.039,65.599,77.311,138.623
+preload,velox,5M,SET,363372.09,0.249,0.000,0.215,0.559,0.919,6.807
+preload,redis,5M,SET,273852.56,0.343,0.008,0.327,0.527,0.775,21.839
+bigkeyspace,velox,5M,GET,444049.72,0.402,0.000,0.335,0.919,1.543,8.823
+bigkeyspace,redis,5M,GET,266418.00,0.709,0.024,0.647,1.127,1.807,11.591
+# memtier_benchmark, 60 s sustained, 1:10 SET:GET, 400 conns, 64 B values, 1M keyspace
+# server,ops_per_sec,p50_ms,p99_ms,p999_ms
+memtier,velox,662754,0.447,3.119,4.415
+memtier,redis,288748,1.327,2.703,3.999</div>
   </details>
 </section>
 
@@ -1047,10 +1137,11 @@ for (const btn of document.querySelectorAll(".copy")) {
 (() => {
   const DATA = {
     conns: {
-      x: [10, 50, 100, 200, 400, 800],
+      x: [10, 50, 100, 200, 400, 800, 1000, 2500, 5000, 10000],
+      ticks: [10, 100, 1000, 10000],
       unit: 'connections',
-      velox: [249875, 399680, 499002, 499500, 661376, 661376],
-      redis: [250000, 400000, 400000, 399680, 398724, 397772],
+      velox: [249875, 399680, 499002, 499500, 661376, 661376, 722805, 719683, 654022, 489836],
+      redis: [250000, 400000, 400000, 399680, 398724, 397772, 420168, 346500, 274499, 165741],
     },
     pipeget: {
       x: [1, 4, 8, 16, 32, 64],
@@ -1108,8 +1199,8 @@ for (const btn of document.querySelectorAll(".copy")) {
       t.textContent = fmtK(Math.round(v));
       svg.append(t);
     }
-    // x ticks at data points
-    for (const v of cfg.x) {
+    // x ticks at data points (or a labeled subset for dense charts)
+    for (const v of (cfg.ticks || cfg.x)) {
       const t = el('text', { x: X(v), y: height - m.bottom + 18, 'text-anchor': 'middle',
         fill: 'var(--mute)', 'font-size': 11, 'font-family': 'var(--mono)' });
       t.textContent = String(v);
