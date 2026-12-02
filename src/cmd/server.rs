@@ -1,7 +1,9 @@
 //! Server / connection commands.
 
 use super::Ctx;
+use crate::persist::rdb;
 use crate::resp::{Args, Reply};
+use std::sync::Arc;
 
 pub fn ping(_ctx: &mut Ctx, args: &Args) -> Reply {
     match args.len() {
@@ -29,4 +31,22 @@ pub fn dbsize(ctx: &mut Ctx, _args: &Args) -> Reply {
 pub fn flushall(ctx: &mut Ctx, _args: &Args) -> Reply {
     ctx.store.flush();
     Reply::OK
+}
+
+pub fn save(ctx: &mut Ctx, _args: &Args) -> Reply {
+    match rdb::save(ctx.store, &rdb::rdb_path(ctx.dir)) {
+        Ok(()) => Reply::OK,
+        Err(e) => Reply::err(format!("ERR save failed: {e}")),
+    }
+}
+
+pub fn bgsave(ctx: &mut Ctx, _args: &Args) -> Reply {
+    let store = Arc::clone(ctx.store);
+    let path = rdb::rdb_path(ctx.dir);
+    std::thread::spawn(move || {
+        if let Err(e) = rdb::save(&store, &path) {
+            eprintln!("[velox] background save failed: {e}");
+        }
+    });
+    Reply::Simple("Background saving started")
 }

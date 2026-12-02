@@ -7,6 +7,7 @@
 
 use crate::cmd::{self, Ctx};
 use crate::config::Config;
+use crate::persist::rdb;
 use crate::resp::{parse_command, Reply};
 use crate::store::{Store, N_SHARDS};
 use std::sync::Arc;
@@ -22,6 +23,11 @@ pub struct Server {
 impl Server {
     pub fn bootstrap(cfg: Config) -> std::io::Result<Server> {
         let store = Arc::new(Store::new());
+
+        let n = rdb::load(&store, &rdb::rdb_path(&cfg.dir))?;
+        if n > 0 {
+            println!("[velox] snapshot loaded: {n} keys");
+        }
 
         // Active TTL sweeper: a few shards every tick, full cycle ~1.6 s.
         let sweeper_store = Arc::clone(&store);

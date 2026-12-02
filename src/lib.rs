@@ -5,6 +5,7 @@
 
 pub mod cmd;
 pub mod config;
+pub mod persist;
 pub mod resp;
 pub mod server;
 pub mod store;

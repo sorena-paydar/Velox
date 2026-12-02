@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use velox::config::Config;
+use velox::persist::rdb;
 use velox::server::Server;
 
 fn main() {
@@ -26,6 +27,21 @@ fn main() {
                 std::process::exit(1);
             }
         };
+
+        // On ctrl-c: snapshot (unless running append-only) and exit.
+        let shutdown = Arc::clone(&server);
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                println!("\n[velox] shutting down");
+                if !shutdown.cfg.appendonly {
+                    match rdb::save(&shutdown.store, &rdb::rdb_path(&shutdown.cfg.dir)) {
+                        Ok(()) => println!("[velox] snapshot saved"),
+                        Err(e) => eprintln!("[velox] snapshot on shutdown failed: {e}"),
+                    }
+                }
+                std::process::exit(0);
+            }
+        });
 
         if let Err(e) = server.run().await {
             eprintln!("[velox] fatal: {e}");
