@@ -1,0 +1,15 @@
+[package]
+name = "velox"
+version = "0.1.0"
+edition = "2021"
+description = "A multi-threaded, Redis-compatible key-value store written in Rust"
+license = "MIT"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros", "signal"] }
+parking_lot = "0.12"
+rand = "0.8"
+
+[profile.release]
+lto = true
+codegen-units = 1
