@@ -11,6 +11,7 @@ pub mod keyspace;
 pub mod list;
 pub mod scan;
 pub mod server;
+pub mod set;
 pub mod string;
 
 use crate::resp::{Args, Reply};
@@ -128,6 +129,24 @@ pub static COMMANDS: &[Cmd] = &[
     cmd!("HINCRBY", 4, hash::hincrby, w),
     cmd!("HINCRBYFLOAT", 4, hash::hincrbyfloat, w),
     cmd!("HSCAN", -3, hash::hscan),
+    // --- sets ---
+    cmd!("SADD", -3, set::sadd, w),
+    cmd!("SREM", -3, set::srem, w),
+    cmd!("SPOP", -2, set::spop, w),
+    cmd!("SRANDMEMBER", -2, set::srandmember),
+    cmd!("SCARD", 2, set::scard),
+    cmd!("SISMEMBER", 3, set::sismember),
+    cmd!("SMISMEMBER", -3, set::smismember),
+    cmd!("SMEMBERS", 2, set::smembers),
+    cmd!("SMOVE", 4, set::smove, w),
+    cmd!("SUNION", -2, set::setop),
+    cmd!("SINTER", -2, set::setop),
+    cmd!("SDIFF", -2, set::setop),
+    cmd!("SUNIONSTORE", -3, set::setop_store, w),
+    cmd!("SINTERSTORE", -3, set::setop_store, w),
+    cmd!("SDIFFSTORE", -3, set::setop_store, w),
+    cmd!("SINTERCARD", -3, set::sintercard),
+    cmd!("SSCAN", -3, set::sscan),
 ];
 
 fn table() -> &'static HashMap<&'static str, &'static Cmd> {
