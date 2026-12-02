@@ -102,13 +102,13 @@ both, load generator in the same Docker network. Headlines:
 
 | Workload                                  | Velox       | Redis 7.4   |
 | ----------------------------------------- | ----------- | ----------- |
-| Sustained 60 s mixed (memtier, 400 conns) | 663k ops/s  | 289k ops/s  |
-| GET, 10,000 connections                   | 490k req/s  | 166k req/s  |
-| &nbsp;&nbsp;&nbsp;p50 at 10,000 conns     | 10.4 ms     | 59.0 ms     |
-| GET, peak (1,000 conns)                   | 723k req/s  | 420k req/s  |
-| GET across a 3.2M-key dataset             | 444k req/s  | 266k req/s  |
-| GET, pipeline 16                          | ~4.0M req/s | ~2.0M req/s |
-| Memory for 3.2M keys (Redis wins)         | 545 MiB     | 481 MiB     |
+| Sustained 60 s mixed (memtier, 400 conns) | 669k ops/s  | 283k ops/s  |
+| GET, 10,000 connections                   | 556k req/s  | 166k req/s  |
+| &nbsp;&nbsp;&nbsp;p50 at 10,000 conns     | 9.2 ms      | 59.6 ms     |
+| GET, peak (1,000 conns)                   | 724k req/s  | 420k req/s  |
+| GET across a 3.2M-key dataset             | 470k req/s  | 285k req/s  |
+| SET, pipeline 16                          | 2.67M req/s | 2.0M req/s  |
+| Memory for 3.16M keys (Redis wins)        | 539 MiB     | 476 MiB     |
 
 Redis saturates one core at 50 connections and plateaus; Velox keeps scaling.
 Stated honestly: at light load Redis has tighter p95/p99 tails while Velox
