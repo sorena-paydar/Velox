@@ -68,6 +68,8 @@ pub static COMMANDS: &[Cmd] = &[
     cmd!("FLUSHDB", -1, server::flushall, w),
     cmd!("SAVE", 1, server::save),
     cmd!("BGSAVE", 1, server::bgsave),
+    cmd!("INFO", -1, server::info),
+    cmd!("CONFIG", -2, server::config),
     // --- keyspace ---
     cmd!("DEL", -2, keyspace::del, w),
     cmd!("EXISTS", -2, keyspace::exists),

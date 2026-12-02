@@ -142,6 +142,25 @@ impl Store {
         self.len() == 0
     }
 
+    /// (live keys, live keys with a TTL) in one pass — for INFO's Keyspace line.
+    pub fn counts(&self) -> (usize, usize) {
+        let now = now_ms();
+        let mut keys = 0;
+        let mut expires = 0;
+        for s in &self.shards {
+            let shard = s.read();
+            for e in shard.map.values() {
+                if !e.is_expired(now) {
+                    keys += 1;
+                    if e.expire_at.is_some() {
+                        expires += 1;
+                    }
+                }
+            }
+        }
+        (keys, expires)
+    }
+
     pub fn flush(&self) {
         for s in &self.shards {
             s.write().map.clear();

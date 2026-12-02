@@ -463,3 +463,37 @@ async fn aof_replay_restores_state() {
         other => panic!("unexpected TTL reply: {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn introspection_commands() {
+    let addr = boot_default("intro").await;
+    let mut c = Client::connect(addr).await;
+
+    match c.cmd(&["INFO"]).await {
+        Resp::Bulk(b) => {
+            let s = String::from_utf8(b).unwrap();
+            assert!(
+                s.contains("velox_version:"),
+                "INFO missing velox_version: {s}"
+            );
+            assert!(
+                s.contains("connected_clients:"),
+                "INFO missing clients: {s}"
+            );
+            assert!(s.contains("db0:keys="), "INFO missing keyspace: {s}");
+        }
+        other => panic!("INFO should return a bulk string, got {other:?}"),
+    }
+    assert_eq!(
+        c.cmd(&["CONFIG", "GET", "maxmemory"]).await,
+        Resp::Array(vec![])
+    );
+    assert_eq!(
+        c.cmd(&["CONFIG", "RESETSTAT"]).await,
+        Resp::Simple("OK".into())
+    );
+    match c.cmd(&["CONFIG", "SET", "maxmemory", "0"]).await {
+        Resp::Err(e) => assert!(e.contains("not supported")),
+        other => panic!("CONFIG SET should be refused, got {other:?}"),
+    }
+}

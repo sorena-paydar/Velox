@@ -10,10 +10,32 @@ use crate::config::Config;
 use crate::persist::{aof, rdb};
 use crate::resp::{parse_command, Reply};
 use crate::store::{Store, N_SHARDS};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+
+/// Live connection count, reported by INFO.
+pub static CONNECTED_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+/// Set once at bootstrap; INFO derives uptime from it.
+pub static STARTED_AT: OnceLock<Instant> = OnceLock::new();
+
+struct ConnGuard;
+
+impl ConnGuard {
+    fn new() -> ConnGuard {
+        CONNECTED_CLIENTS.fetch_add(1, Ordering::Relaxed);
+        ConnGuard
+    }
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        CONNECTED_CLIENTS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub struct Server {
     pub store: Arc<Store>,
@@ -24,6 +46,7 @@ pub struct Server {
 impl Server {
     /// Load persisted state, start background tasks, and return the server.
     pub fn bootstrap(cfg: Config) -> std::io::Result<Server> {
+        STARTED_AT.get_or_init(Instant::now);
         let store = Arc::new(Store::new());
 
         // Prefer the AOF when append-only mode is on (it is the more complete
@@ -114,6 +137,7 @@ impl Server {
 }
 
 async fn handle_connection(server: Arc<Server>, mut socket: TcpStream) -> std::io::Result<()> {
+    let _conn_guard = ConnGuard::new();
     socket.set_nodelay(true).ok();
     let mut in_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
     let mut out_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
