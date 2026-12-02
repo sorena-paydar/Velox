@@ -6,6 +6,8 @@
 //! commands from different connections execute in parallel on the runtime's
 //! worker threads.
 
+pub mod keyspace;
+pub mod scan;
 pub mod server;
 pub mod string;
 
@@ -60,6 +62,21 @@ pub static COMMANDS: &[Cmd] = &[
     cmd!("DBSIZE", 1, server::dbsize),
     cmd!("FLUSHALL", -1, server::flushall, w),
     cmd!("FLUSHDB", -1, server::flushall, w),
+    // --- keyspace ---
+    cmd!("DEL", -2, keyspace::del, w),
+    cmd!("EXISTS", -2, keyspace::exists),
+    cmd!("TYPE", 2, keyspace::type_cmd),
+    cmd!("KEYS", 2, keyspace::keys),
+    cmd!("SCAN", -2, keyspace::scan),
+    cmd!("EXPIRE", 3, keyspace::expire, w),
+    cmd!("PEXPIRE", 3, keyspace::expire, w),
+    cmd!("EXPIREAT", 3, keyspace::expire, w),
+    cmd!("PEXPIREAT", 3, keyspace::expire, w),
+    cmd!("TTL", 2, keyspace::ttl),
+    cmd!("PTTL", 2, keyspace::ttl),
+    cmd!("EXPIRETIME", 2, keyspace::expiretime),
+    cmd!("PEXPIRETIME", 2, keyspace::expiretime),
+    cmd!("PERSIST", 2, keyspace::persist, w),
     // --- strings ---
     cmd!("GET", 2, string::get),
     cmd!("SET", -3, string::set, w),

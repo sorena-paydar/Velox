@@ -8,8 +8,9 @@
 use crate::cmd::{self, Ctx};
 use crate::config::Config;
 use crate::resp::{parse_command, Reply};
-use crate::store::Store;
+use crate::store::{Store, N_SHARDS};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -21,6 +22,20 @@ pub struct Server {
 impl Server {
     pub fn bootstrap(cfg: Config) -> std::io::Result<Server> {
         let store = Arc::new(Store::new());
+
+        // Active TTL sweeper: a few shards every tick, full cycle ~1.6 s.
+        let sweeper_store = Arc::clone(&store);
+        tokio::spawn(async move {
+            const SHARDS_PER_TICK: usize = 4;
+            let mut cursor = 0usize;
+            let mut tick = tokio::time::interval(Duration::from_millis(25));
+            loop {
+                tick.tick().await;
+                sweeper_store.sweep_expired(cursor, SHARDS_PER_TICK);
+                cursor = (cursor + SHARDS_PER_TICK) % N_SHARDS;
+            }
+        });
+
         Ok(Server { store, cfg })
     }
 
