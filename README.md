@@ -1,6 +1,10 @@
 # Velox
 
+[![CI](https://github.com/sorena-paydar/Velox/actions/workflows/ci.yml/badge.svg)](https://github.com/sorena-paydar/Velox/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 A multi-threaded, Redis-compatible key-value store written in Rust.
+**Website & docs:** [sorena-paydar.github.io/Velox](https://sorena-paydar.github.io/Velox/)
 
 Velox speaks the RESP2 wire protocol, so any Redis client works against it
 unchanged. Where vanilla Redis executes commands on a single thread, Velox
