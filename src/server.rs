@@ -1,0 +1,115 @@
+//! The network server: accept loop and per-connection tasks.
+//!
+//! Velox runs on tokio's multi-threaded runtime: every connection is a task,
+//! tasks are scheduled across one worker thread per core, and commands from
+//! different connections execute truly in parallel against the sharded store.
+//! Handlers are synchronous and never hold a shard lock across an await.
+
+use crate::cmd::{self, Ctx};
+use crate::config::Config;
+use crate::resp::{parse_command, Reply};
+use crate::store::Store;
+use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+pub struct Server {
+    pub store: Arc<Store>,
+    pub cfg: Config,
+}
+
+impl Server {
+    pub fn bootstrap(cfg: Config) -> std::io::Result<Server> {
+        let store = Arc::new(Store::new());
+        Ok(Server { store, cfg })
+    }
+
+    pub async fn run(self: Arc<Self>) -> std::io::Result<()> {
+        let listener = TcpListener::bind(("0.0.0.0", self.cfg.port)).await?;
+        println!(
+            "[velox] listening on 0.0.0.0:{} ({} worker threads)",
+            self.cfg.port,
+            tokio::runtime::Handle::current().metrics().num_workers()
+        );
+        self.serve(listener).await
+    }
+
+    /// Accept loop over an already-bound listener (lets tests use port 0).
+    pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+        loop {
+            let (socket, _) = listener.accept().await?;
+            let server = Arc::clone(&self);
+            tokio::spawn(async move {
+                if let Err(e) = handle_connection(server, socket).await {
+                    // Normal disconnects surface as UnexpectedEof/BrokenPipe;
+                    // only log the unusual ones.
+                    if e.kind() != std::io::ErrorKind::UnexpectedEof
+                        && e.kind() != std::io::ErrorKind::BrokenPipe
+                        && e.kind() != std::io::ErrorKind::ConnectionReset
+                    {
+                        eprintln!("[velox] connection error: {e}");
+                    }
+                }
+            });
+        }
+    }
+
+    /// Run one command.
+    pub fn execute(&self, args: &Vec<Vec<u8>>) -> Reply {
+        let mut ctx = Ctx {
+            store: &self.store,
+            dir: &self.cfg.dir,
+            prop_override: None,
+        };
+        let (reply, _spec) = cmd::dispatch(&mut ctx, args);
+        reply
+    }
+}
+
+async fn handle_connection(server: Arc<Server>, mut socket: TcpStream) -> std::io::Result<()> {
+    socket.set_nodelay(true).ok();
+    let mut in_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut out_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut read_chunk = [0u8; 16 * 1024];
+
+    loop {
+        let n = socket.read(&mut read_chunk).await?;
+        if n == 0 {
+            return Ok(()); // client closed
+        }
+        in_buf.extend_from_slice(&read_chunk[..n]);
+
+        // Drain every complete pipelined command before writing replies.
+        let mut consumed = 0usize;
+        loop {
+            match parse_command(&in_buf[consumed..]) {
+                Ok(Some((args, used))) => {
+                    consumed += used;
+                    if args.is_empty() {
+                        continue; // empty inline line
+                    }
+                    if args[0].eq_ignore_ascii_case(b"QUIT") {
+                        Reply::OK.encode(&mut out_buf);
+                        socket.write_all(&out_buf).await?;
+                        return Ok(());
+                    }
+                    let reply = server.execute(&args);
+                    reply.encode(&mut out_buf);
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    let mut err = Vec::new();
+                    Reply::err(format!("ERR {}", e.0)).encode(&mut err);
+                    socket.write_all(&err).await?;
+                    return Ok(()); // protocol errors are fatal to the connection
+                }
+            }
+        }
+        in_buf.drain(..consumed);
+
+        if !out_buf.is_empty() {
+            socket.write_all(&out_buf).await?;
+            out_buf.clear();
+        }
+    }
+}
