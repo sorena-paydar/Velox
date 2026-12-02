@@ -13,6 +13,7 @@ pub mod scan;
 pub mod server;
 pub mod set;
 pub mod string;
+pub mod zset;
 
 use crate::resp::{Args, Reply};
 use crate::store::{now_ms, Shard, Store};
@@ -147,6 +148,21 @@ pub static COMMANDS: &[Cmd] = &[
     cmd!("SDIFFSTORE", -3, set::setop_store, w),
     cmd!("SINTERCARD", -3, set::sintercard),
     cmd!("SSCAN", -3, set::sscan),
+    // --- sorted sets ---
+    cmd!("ZADD", -4, zset::zadd, w),
+    cmd!("ZCARD", 2, zset::zcard),
+    cmd!("ZSCORE", 3, zset::zscore),
+    cmd!("ZCOUNT", 4, zset::zcount),
+    cmd!("ZINCRBY", 4, zset::zincrby, w),
+    cmd!("ZPOPMIN", -2, zset::zpop, w),
+    cmd!("ZPOPMAX", -2, zset::zpop, w),
+    cmd!("ZRANGE", -4, zset::zrange),
+    cmd!("ZRANGEBYSCORE", -4, zset::zrangebyscore),
+    cmd!("ZREVRANGEBYSCORE", -4, zset::zrangebyscore),
+    cmd!("ZRANK", 3, zset::zrank),
+    cmd!("ZREVRANK", 3, zset::zrank),
+    cmd!("ZREM", -3, zset::zrem, w),
+    cmd!("ZSCAN", -3, zset::zscan),
 ];
 
 fn table() -> &'static HashMap<&'static str, &'static Cmd> {
