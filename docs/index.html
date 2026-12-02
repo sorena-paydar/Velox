@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="description" content="Velox: a multi-threaded, Redis-compatible key-value store written in Rust. 106 commands with transactions, benchmarked against Redis 7.4 up to 10,000 connections.">
+<meta name="description" content="Velox: a multi-threaded, Redis-compatible key-value store written in Rust. 106 commands, transactions, maxmemory eviction, benchmarked against Redis 7.4.">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%230d1219'/><text x='50' y='76' font-size='78' font-family='monospace' font-weight='bold' text-anchor='middle' fill='%23e06a33'>V</text></svg>">
 <title>Velox</title>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@400;500;700;900&family=JetBrains+Mono:wght@400;600&display=swap">
@@ -384,6 +384,8 @@ WantedBy=multi-user.target</div>
         <tr><td><code>--dir &lt;path&gt;</code></td><td class="num">.</td><td>Directory for persistence files (<code>velox.rdb</code>, <code>velox.aof</code>).</td></tr>
         <tr><td><code>--appendonly</code></td><td class="num">off</td><td>Log every write to an append-only file and replay it on startup.</td></tr>
         <tr><td><code>--threads &lt;n&gt;</code></td><td class="num">cores</td><td>Worker threads for the runtime; the default is one per logical core.</td></tr>
+        <tr><td><code>--maxmemory &lt;size&gt;</code></td><td class="num">0 (off)</td><td>Memory limit (<code>512mb</code>, <code>4gb</code>); writes over the limit trigger eviction.</td></tr>
+        <tr><td><code>--maxmemory-policy &lt;p&gt;</code></td><td class="num">noeviction</td><td>noeviction, allkeys-lru, allkeys-random, volatile-lru, volatile-random, volatile-ttl.</td></tr>
       </tbody>
     </table></div>
 
@@ -484,6 +486,8 @@ let ttl: i64 = con.ttl("session:9f2")?;</div>
               <tr><td><code>--dir</code></td><td class="num">.</td><td>Holds <code>velox.rdb</code> and <code>velox.aof</code>. In Docker this is <code>/data</code>.</td></tr>
               <tr><td><code>--appendonly</code></td><td class="num">off</td><td>Switches durability from snapshots to the AOF. With it on, startup replays the AOF and ctrl-c does not snapshot.</td></tr>
               <tr><td><code>--threads</code></td><td class="num">one per core</td><td>Caps the runtime’s worker threads. Useful when pinning Velox to a CPU subset next to other services.</td></tr>
+              <tr><td><code>--maxmemory</code></td><td class="num">0 (off)</td><td>Exact used-memory accounting (counting allocator). Writes over the limit evict per policy or answer OOM; reads always work. INFO reports used_memory.</td></tr>
+              <tr><td><code>--maxmemory-policy</code></td><td class="num">noeviction</td><td>Approximate LRU (sampled, 16-bit clock in the entry's spare bits), TTL-soonest, or random — all keys or volatile-only.</td></tr>
             </tbody>
           </table></div>
 
@@ -629,8 +633,8 @@ hash   := count, (f,v)…   set  := count, blob…   zset := count, (score, memb
 
           <h3>Roadmap</h3>
           <ul>
-            <li><code>MULTI</code>/<code>EXEC</code> — per-connection queue, cross-shard ordered locking</li>
-            <li>Pub/Sub</li>
+            <li><code>WATCH</code> — optimistic locking</li>
+            <li><code>AUTH</code> + TLS, then pub/sub and Lua scripting</li>
             <li>Skiplist-backed sorted set for O(log n) ranks</li>
             <li>AOF rewrite/compaction (<code>BGREWRITEAOF</code>)</li>
             <li><code>INFO</code>, <code>CONFIG GET/SET</code>, keyspace notifications</li>
@@ -950,7 +954,7 @@ const CMDS = [
   ["QUIT","QUIT","server",0,"Replies OK and closes the connection."],
   ["TYPE","TYPE key","server",0,"Type of the value: string, list, hash, set, zset, or none."],
   ["INFO","INFO [section]","server",0,"Server, clients and keyspace stats; monitoring tools probe this."],
-  ["CONFIG","CONFIG GET pattern","server",0,"Compatibility stub: GET answers empty, SET is refused."],
+  ["CONFIG","CONFIG GET pattern","server",0,"GET answers maxmemory, maxmemory-policy and appendonly; SET is refused."],
   ["MULTI","MULTI","server",0,"Starts a transaction; following commands queue with QUEUED."],
   ["EXEC","EXEC","server",1,"Runs the queued commands atomically; whole-keyspace lock for the duration."],
   ["DISCARD","DISCARD","server",0,"Drops the queued transaction."],

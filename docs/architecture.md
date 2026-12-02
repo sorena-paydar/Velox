@@ -102,6 +102,18 @@ second lookup into a separate `expires` dict. Enforcement is two-layered:
    cycle ≈ 1.6 s), removing expired entries so memory is actually reclaimed
    even for keys nobody touches again.
 
+## Memory limit and eviction
+
+Used memory is exact: a counting global allocator (sharded over 64 padded
+slots to stay contention-free at millions of ops/s) tracks every live heap
+byte, the same approach as Redis' zmalloc. With `--maxmemory` set, each write
+first checks the counter; over the limit, victims are evicted one at a time —
+sampled from randomly-seeded shard maps, picked by policy (approximate LRU
+via a 16-bit clock packed into the entry's spare expiry bits, soonest-TTL, or
+random; all-keys or volatile-only) — until the process is back under. If
+nothing is evictable, the write answers the standard `OOM` error; reads
+always proceed. Evictions propagate to the AOF as `DEL`s.
+
 ## Protocol layer
 
 `src/resp.rs` implements an incremental RESP2 parser: it consumes complete

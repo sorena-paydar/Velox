@@ -113,13 +113,50 @@ impl Server {
         }
     }
 
+    /// Before a write: evict per policy if over maxmemory; refuse the write
+    /// if the pass could not get back under the limit. Evictions propagate to
+    /// the AOF as DELs (replay must drop the same keys).
+    fn enforce_maxmemory(&self) -> Result<(), Reply> {
+        if self.cfg.maxmemory == 0 || crate::alloc::used_memory() <= self.cfg.maxmemory {
+            return Ok(());
+        }
+        let (evicted, over) =
+            match crate::evict::enforce(&self.store, self.cfg.policy, self.cfg.maxmemory) {
+                Ok(keys) => (keys, false),
+                Err(keys) => (keys, true),
+            };
+        if let Some(tx) = &self.aof_tx {
+            for key in &evicted {
+                let _ = tx.send(vec![b"DEL".to_vec(), key.to_vec()]);
+            }
+        }
+        if over {
+            Err(Reply::err(
+                "OOM command not allowed when used memory > 'maxmemory'.",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
     /// Run one command and handle AOF propagation.
     pub fn execute(&self, args: &Vec<Vec<u8>>) -> Reply {
+        let spec = cmd::check(args);
+        if let Ok(spec) = &spec {
+            if spec.write {
+                if let Err(oom) = self.enforce_maxmemory() {
+                    return oom;
+                }
+            }
+        }
         let mut ctx = Ctx {
             store: &self.store,
             dir: &self.cfg.dir,
             prop_override: None,
             world: None,
+            maxmemory: self.cfg.maxmemory,
+            policy: self.cfg.policy,
+            aof_on: self.cfg.appendonly,
         };
         let (reply, spec) = cmd::dispatch(&mut ctx, args);
         if let (Some(tx), Some(spec)) = (&self.aof_tx, spec) {
@@ -141,15 +178,31 @@ impl Server {
     /// interleave. Runtime errors do not abort the rest of the queue (Redis
     /// semantics); AOF propagation is collected and sent after the locks drop.
     pub fn exec_transaction(&self, queue: &[Vec<Vec<u8>>]) -> Reply {
+        // Enforce maxmemory before taking the world lock (eviction takes its
+        // own shard locks). If still over, write commands inside the
+        // transaction answer OOM while reads proceed.
+        let oom = queue
+            .iter()
+            .any(|a| matches!(cmd::check(a), Ok(s) if s.write))
+            && self.enforce_maxmemory().is_err();
         let mut world = cmd::World::lock(&self.store);
         let mut replies = Vec::with_capacity(queue.len());
         let mut pending_aof: Vec<Vec<Vec<u8>>> = Vec::new();
         for args in queue {
+            if oom && matches!(cmd::check(args), Ok(s) if s.write) {
+                replies.push(Reply::err(
+                    "OOM command not allowed when used memory > 'maxmemory'.",
+                ));
+                continue;
+            }
             let mut ctx = Ctx {
                 store: &self.store,
                 dir: &self.cfg.dir,
                 prop_override: None,
                 world: Some(&mut world),
+                maxmemory: self.cfg.maxmemory,
+                policy: self.cfg.policy,
+                aof_on: self.cfg.appendonly,
             };
             let (reply, spec) = cmd::dispatch(&mut ctx, args);
             if let (Some(_), Some(spec)) = (&self.aof_tx, spec) {

@@ -45,6 +45,9 @@ in parallel on one worker thread per core.
   fsync and deterministic replay (relative TTLs are rewritten to absolute
   `PEXPIREAT`s; `SPOP` is propagated as the `SREM` of what it actually
   popped).
+- **maxmemory + eviction** — bound the cache and evict by approximate LRU,
+  TTL, or random, over all keys or only volatile ones; exact used-memory
+  accounting via a sharded counting allocator (zmalloc-style).
 - **Transactions** — `MULTI`/`EXEC`/`DISCARD` with Redis semantics;
   EXEC is atomic across the whole keyspace at zero cost to
   non-transactional commands.
@@ -77,6 +80,8 @@ velox [port] [--dir <path>] [--appendonly] [--threads <n>]
 | `--dir`        | `.`     | Directory for `velox.rdb` / `velox.aof`   |
 | `--appendonly` | off     | Log every write; replay it on startup     |
 | `--threads`    | cores   | Worker threads for the runtime            |
+| `--maxmemory`  | 0 (off) | Memory limit, e.g. `512mb`, `4gb`         |
+| `--maxmemory-policy` | noeviction | `allkeys-lru`, `volatile-ttl`, …    |
 
 ## Testing
 
@@ -121,6 +126,13 @@ docker run --rm --network bench redis:7 redis-benchmark -h vx -p 6399 \
 docker run --rm --network bench redis:7 redis-benchmark -h rd -p 6379 \
   -t set,get -n 1000000 -c 200 --threads 8 -r 100000 -q
 ```
+
+## Roadmap
+
+What stands between Velox and replacing your Redis is written down honestly
+in [ROADMAP.md](ROADMAP.md): security, AOF rewrite, differential testing,
+WATCH/pub-sub/Lua, and replication — in the order that removes the most
+reasons to say no.
 
 ## Design notes
 

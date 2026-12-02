@@ -2,11 +2,65 @@
 //!
 //! ```text
 //! velox [port] [--dir <path>] [--appendonly] [--threads <n>]
+//!       [--maxmemory <size>] [--maxmemory-policy <policy>]
 //! ```
 
 use std::path::PathBuf;
 
 pub const DEFAULT_PORT: u16 = 6399;
+
+/// What to do when used memory exceeds `maxmemory` before a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictionPolicy {
+    NoEviction,
+    AllkeysLru,
+    AllkeysRandom,
+    VolatileLru,
+    VolatileRandom,
+    VolatileTtl,
+}
+
+impl EvictionPolicy {
+    pub fn parse(s: &str) -> Option<EvictionPolicy> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "noeviction" => EvictionPolicy::NoEviction,
+            "allkeys-lru" => EvictionPolicy::AllkeysLru,
+            "allkeys-random" => EvictionPolicy::AllkeysRandom,
+            "volatile-lru" => EvictionPolicy::VolatileLru,
+            "volatile-random" => EvictionPolicy::VolatileRandom,
+            "volatile-ttl" => EvictionPolicy::VolatileTtl,
+            _ => return None,
+        })
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            EvictionPolicy::NoEviction => "noeviction",
+            EvictionPolicy::AllkeysLru => "allkeys-lru",
+            EvictionPolicy::AllkeysRandom => "allkeys-random",
+            EvictionPolicy::VolatileLru => "volatile-lru",
+            EvictionPolicy::VolatileRandom => "volatile-random",
+            EvictionPolicy::VolatileTtl => "volatile-ttl",
+        }
+    }
+}
+
+/// "100mb", "2gb", "512kb" or plain bytes (1024-based, like Redis).
+pub fn parse_size(s: &str) -> Option<usize> {
+    let s = s.trim().to_ascii_lowercase();
+    let (num, mult) = if let Some(n) = s.strip_suffix("gb") {
+        (n, 1usize << 30)
+    } else if let Some(n) = s.strip_suffix("mb") {
+        (n, 1 << 20)
+    } else if let Some(n) = s.strip_suffix("kb") {
+        (n, 1 << 10)
+    } else if let Some(n) = s.strip_suffix('b') {
+        (n, 1)
+    } else {
+        (s.as_str(), 1)
+    };
+    num.trim().parse::<usize>().ok()?.checked_mul(mult)
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -16,6 +70,9 @@ pub struct Config {
     pub appendonly: bool,
     /// Worker threads; 0 means one per logical core.
     pub threads: usize,
+    /// Memory limit in bytes; 0 = unlimited.
+    pub maxmemory: usize,
+    pub policy: EvictionPolicy,
 }
 
 impl Default for Config {
@@ -25,6 +82,8 @@ impl Default for Config {
             dir: PathBuf::from("."),
             appendonly: false,
             threads: 0,
+            maxmemory: 0,
+            policy: EvictionPolicy::NoEviction,
         }
     }
 }
@@ -45,10 +104,27 @@ impl Config {
                     let v = iter.next().ok_or("--threads requires a number")?;
                     cfg.threads = v.parse().map_err(|_| "--threads: invalid number")?;
                 }
+                "--maxmemory" => {
+                    let v = iter.next().ok_or("--maxmemory requires a size")?;
+                    cfg.maxmemory =
+                        parse_size(&v).ok_or_else(|| format!("--maxmemory: invalid size '{v}'"))?;
+                }
+                "--maxmemory-policy" => {
+                    let v = iter.next().ok_or("--maxmemory-policy requires a policy")?;
+                    cfg.policy = EvictionPolicy::parse(&v).ok_or_else(|| {
+                        format!(
+                            "--maxmemory-policy: unknown policy '{v}' (noeviction, \
+                             allkeys-lru, allkeys-random, volatile-lru, volatile-random, \
+                             volatile-ttl)"
+                        )
+                    })?;
+                }
                 "--help" | "-h" => {
                     return Err(format!(
                         "Usage: velox [port] [--dir <path>] [--appendonly] [--threads <n>]\n\
-                         Defaults: port {DEFAULT_PORT}, dir ., appendonly off, threads = cores"
+                         \x20            [--maxmemory <size>] [--maxmemory-policy <policy>]\n\
+                         Defaults: port {DEFAULT_PORT}, dir ., appendonly off, threads = cores,\n\
+                         \x20         maxmemory 0 (unlimited), policy noeviction"
                     ));
                 }
                 p if !p.starts_with('-') && !positional_seen => {

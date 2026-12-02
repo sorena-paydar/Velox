@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use velox::config::Config;
+use velox::config::{Config, EvictionPolicy};
 use velox::server::Server;
 
 /// Minimal RESP2 value for assertions.
@@ -486,7 +486,7 @@ async fn introspection_commands() {
     }
     assert_eq!(
         c.cmd(&["CONFIG", "GET", "maxmemory"]).await,
-        Resp::Array(vec![])
+        Resp::Array(vec![Resp::bulk("maxmemory"), Resp::bulk("0")])
     );
     assert_eq!(
         c.cmd(&["CONFIG", "RESETSTAT"]).await,
@@ -611,4 +611,64 @@ async fn transactions_are_atomic_under_concurrency() {
 
     let mut c = Client::connect(addr).await;
     assert_eq!(c.cmd(&["GET", "pair"]).await, Resp::bulk("400"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn maxmemory_noeviction_refuses_writes() {
+    // A limit far below the process baseline: every write must answer OOM,
+    // while reads keep working.
+    let cfg = Config {
+        dir: temp_dir("oom"),
+        maxmemory: 1024 * 1024,
+        policy: EvictionPolicy::NoEviction,
+        ..Config::default()
+    };
+    let addr = boot(cfg).await;
+    let mut c = Client::connect(addr).await;
+    match c.cmd(&["SET", "k", "v"]).await {
+        Resp::Err(e) => assert!(e.starts_with("OOM"), "expected OOM, got {e}"),
+        other => panic!("expected OOM error, got {other:?}"),
+    }
+    assert_eq!(c.cmd(&["GET", "k"]).await, Resp::Nil);
+    assert_eq!(c.cmd(&["PING"]).await, Resp::Simple("PONG".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn maxmemory_lru_evicts_instead_of_failing() {
+    // Write ~128 MB of values under a 64 MB cap: eviction must keep every
+    // write succeeding and the final keyspace strictly smaller than what was
+    // written.
+    let cfg = Config {
+        dir: temp_dir("evict"),
+        maxmemory: 64 * 1024 * 1024,
+        policy: EvictionPolicy::AllkeysLru,
+        ..Config::default()
+    };
+    let addr = boot(cfg).await;
+    let mut c = Client::connect(addr).await;
+    let payload = "x".repeat(16 * 1024);
+    let total = 8000;
+    for i in 0..total {
+        match c.cmd(&["SET", &format!("blob:{i}"), &payload]).await {
+            Resp::Simple(ok) => assert_eq!(ok, "OK"),
+            other => panic!("write {i} failed under eviction: {other:?}"),
+        }
+    }
+    let Resp::Int(keys) = c.cmd(&["DBSIZE"]).await else {
+        panic!("DBSIZE failed")
+    };
+    assert!(
+        (keys as usize) < total,
+        "nothing was evicted: {keys} keys survived out of {total}"
+    );
+    assert!(keys > 100, "evicted far too much: only {keys} keys left");
+    // INFO reports the memory machinery.
+    match c.cmd(&["INFO"]).await {
+        Resp::Bulk(b) => {
+            let s = String::from_utf8(b).unwrap();
+            assert!(s.contains("used_memory:"));
+            assert!(s.contains("maxmemory_policy:allkeys-lru"));
+        }
+        other => panic!("INFO failed: {other:?}"),
+    }
 }

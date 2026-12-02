@@ -73,6 +73,10 @@ pub struct Ctx<'a, 'w> {
     pub prop_override: Option<Vec<Args>>,
     /// Present while executing inside MULTI/EXEC: the whole keyspace, locked.
     pub world: Option<&'a mut World<'w>>,
+    /// Config facts some commands report (INFO, CONFIG GET).
+    pub maxmemory: usize,
+    pub policy: crate::config::EvictionPolicy,
+    pub aof_on: bool,
 }
 
 pub struct Cmd {

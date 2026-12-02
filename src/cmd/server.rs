@@ -105,6 +105,11 @@ pub fn info(ctx: &mut Ctx, _args: &Args) -> Reply {
          uptime_in_seconds:{}\r\n\
          \r\n# Clients\r\n\
          connected_clients:{}\r\n\
+         \r\n# Memory\r\n\
+         used_memory:{}\r\n\
+         used_memory_human:{}\r\n\
+         maxmemory:{}\r\n\
+         maxmemory_policy:{}\r\n\
          \r\n# Keyspace\r\n\
          db0:keys={},expires={}\r\n",
         env!("CARGO_PKG_VERSION"),
@@ -113,19 +118,53 @@ pub fn info(ctx: &mut Ctx, _args: &Args) -> Reply {
         std::process::id(),
         uptime,
         clients,
+        crate::alloc::used_memory(),
+        human_bytes(crate::alloc::used_memory()),
+        ctx.maxmemory,
+        ctx.policy.name(),
         keys,
         expires,
     );
     Reply::Bulk(body.into_bytes())
 }
 
-/// CONFIG GET/RESETSTAT/REWRITE are accepted as benign stubs (redis-benchmark
-/// and several clients probe CONFIG GET on connect); CONFIG SET is refused
-/// honestly since nothing is configurable at runtime.
-pub fn config(_ctx: &mut Ctx, args: &Args) -> Reply {
+fn human_bytes(n: usize) -> String {
+    if n >= 1 << 30 {
+        format!("{:.2}G", n as f64 / (1u64 << 30) as f64)
+    } else if n >= 1 << 20 {
+        format!("{:.2}M", n as f64 / (1 << 20) as f64)
+    } else if n >= 1 << 10 {
+        format!("{:.2}K", n as f64 / (1 << 10) as f64)
+    } else {
+        format!("{n}B")
+    }
+}
+
+/// CONFIG GET answers the handful of parameters Velox actually has (clients
+/// and tools probe these on connect); CONFIG SET is refused honestly since
+/// nothing is configurable at runtime yet.
+pub fn config(ctx: &mut Ctx, args: &Args) -> Reply {
     let sub = String::from_utf8_lossy(&args[1]).to_ascii_uppercase();
     match sub.as_str() {
-        "GET" => Reply::Array(vec![]),
+        "GET" => {
+            let pattern = args.get(2).cloned().unwrap_or_else(|| b"*".to_vec());
+            let known: [(&str, String); 3] = [
+                ("maxmemory", ctx.maxmemory.to_string()),
+                ("maxmemory-policy", ctx.policy.name().to_string()),
+                (
+                    "appendonly",
+                    if ctx.aof_on { "yes" } else { "no" }.to_string(),
+                ),
+            ];
+            let mut out = Vec::new();
+            for (name, value) in known {
+                if crate::cmd::scan::glob_match(&pattern, name.as_bytes()) {
+                    out.push(Reply::Bulk(name.as_bytes().to_vec()));
+                    out.push(Reply::Bulk(value.into_bytes()));
+                }
+            }
+            Reply::Array(out)
+        }
         "RESETSTAT" | "REWRITE" => Reply::OK,
         "SET" => Reply::err("ERR CONFIG SET is not supported"),
         other => Reply::err(format!("ERR Unknown CONFIG subcommand '{other}'")),

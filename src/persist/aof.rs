@@ -91,6 +91,9 @@ pub fn replay(store: &Arc<Store>, dir: &Path) -> io::Result<usize> {
                     dir,
                     prop_override: None,
                     world: None,
+                    maxmemory: 0,
+                    policy: crate::config::EvictionPolicy::NoEviction,
+                    aof_on: false,
                 };
                 let (reply, _) = cmd::dispatch(&mut ctx, &args);
                 if reply.is_err() {

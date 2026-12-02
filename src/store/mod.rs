@@ -26,43 +26,85 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// A stored value plus its expiry. The deadline is a bare u64 (0 = never)
-/// instead of an `Option<u64>`, which saves 8 bytes of padding per key.
-#[derive(Debug, Clone)]
+/// A stored value plus one packed metadata word: the low 48 bits hold the
+/// expiry deadline in ms (0 = never, good until the year 10889), the high 16
+/// bits an approximate-LRU clock (16-second resolution, wraps in ~12 days).
+/// Packing keeps Entry at 32 bytes; the word is atomic so reads can refresh
+/// the LRU clock while holding only the shard's read lock.
+#[derive(Debug)]
 pub struct Entry {
     pub val: Value,
-    expire_at_ms: u64,
+    meta: std::sync::atomic::AtomicU64,
+}
+
+const EXPIRE_MASK: u64 = (1 << 48) - 1;
+const LRU_SHIFT: u32 = 48;
+
+/// The LRU clock for a given wall time: 16-second ticks, truncated to 16 bits.
+pub fn lru_clock(now_ms: u64) -> u16 {
+    (now_ms / 16_000) as u16
+}
+
+/// How many LRU ticks ago this entry was last touched (wrap-aware).
+pub fn lru_age(e: &Entry, now_ms: u64) -> u16 {
+    lru_clock(now_ms).wrapping_sub(e.lru())
+}
+
+impl Clone for Entry {
+    fn clone(&self) -> Self {
+        Entry {
+            val: self.val.clone(),
+            meta: std::sync::atomic::AtomicU64::new(self.meta_raw()),
+        }
+    }
 }
 
 impl Entry {
     pub fn new(val: Value) -> Self {
-        Entry {
-            val,
-            expire_at_ms: 0,
-        }
+        Entry::with_expire(val, None)
     }
 
     pub fn with_expire(val: Value, expire_at: Option<u64>) -> Self {
+        let clock = lru_clock(now_ms());
+        let meta = (expire_at.unwrap_or(0) & EXPIRE_MASK) | ((clock as u64) << LRU_SHIFT);
         Entry {
             val,
-            expire_at_ms: expire_at.unwrap_or(0),
+            meta: std::sync::atomic::AtomicU64::new(meta),
         }
     }
 
+    fn meta_raw(&self) -> u64 {
+        self.meta.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn expire_at(&self) -> Option<u64> {
-        if self.expire_at_ms == 0 {
-            None
-        } else {
-            Some(self.expire_at_ms)
+        match self.meta_raw() & EXPIRE_MASK {
+            0 => None,
+            at => Some(at),
         }
     }
 
     pub fn set_expire_at(&mut self, at: Option<u64>) {
-        self.expire_at_ms = at.unwrap_or(0);
+        let lru = self.meta_raw() & !EXPIRE_MASK;
+        *self.meta.get_mut() = lru | (at.unwrap_or(0) & EXPIRE_MASK);
     }
 
     pub fn is_expired(&self, now: u64) -> bool {
-        self.expire_at_ms != 0 && self.expire_at_ms <= now
+        let at = self.meta_raw() & EXPIRE_MASK;
+        at != 0 && at <= now
+    }
+
+    fn lru(&self) -> u16 {
+        (self.meta_raw() >> LRU_SHIFT) as u16
+    }
+
+    /// Record an access (relaxed, racy by design — approximate LRU).
+    pub fn touch(&self, now: u64) {
+        let meta = self.meta_raw();
+        let fresh = (meta & EXPIRE_MASK) | ((lru_clock(now) as u64) << LRU_SHIFT);
+        if fresh != meta {
+            self.meta.store(fresh, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -75,7 +117,9 @@ impl Shard {
     /// Read access that treats expired entries as absent (removal is left to
     /// the sweeper, since we may only hold a read lock).
     pub fn get(&self, key: &[u8], now: u64) -> Option<&Entry> {
-        self.map.get(key).filter(|e| !e.is_expired(now))
+        let e = self.map.get(key).filter(|e| !e.is_expired(now))?;
+        e.touch(now);
+        Some(e)
     }
 
     /// Write access that reaps an expired entry on the spot.
@@ -86,7 +130,9 @@ impl Shard {
                 return None;
             }
         }
-        self.map.get_mut(key)
+        let e = self.map.get_mut(key)?;
+        e.touch(now);
+        Some(e)
     }
 
     /// Remove a live key. Returns false if absent or already expired.
