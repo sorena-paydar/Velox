@@ -615,8 +615,11 @@ async fn transactions_are_atomic_under_concurrency() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn maxmemory_noeviction_refuses_writes() {
-    // A limit far below the process baseline: every write must answer OOM,
-    // while reads keep working.
+    // The server runs in-process, so this buffer counts against the global
+    // allocator and guarantees usage is over the 1 MB limit regardless of
+    // what the other tests have allocated so far: every write must answer
+    // OOM, while reads keep working.
+    let _ballast = vec![0u8; 2 * 1024 * 1024];
     let cfg = Config {
         dir: temp_dir("oom"),
         maxmemory: 1024 * 1024,
