@@ -10,7 +10,8 @@ most reasons to say "no".
 - [x] `maxmemory` + eviction policies (noeviction, allkeys-lru,
       allkeys-random, volatile-lru, volatile-random, volatile-ttl) — a cache
       that cannot bound its memory is not a cache
-- [ ] `AUTH` (`requirepass`), TLS via rustls, bind 127.0.0.1 by default
+- [x] `AUTH` (`requirepass`), TLS via rustls, bind 127.0.0.1 by default,
+      protected mode (public bind without a password refuses to start)
 - [ ] AOF rewrite (`BGREWRITEAOF` + auto-trigger on growth)
 - [ ] Differential testing: randomized command sequences fired at Velox and
       real Redis side by side, every reply diffed, running in CI

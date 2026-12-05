@@ -52,11 +52,13 @@ in parallel on one worker thread per core.
   EXEC is atomic across the whole keyspace at zero cost to
   non-transactional commands.
 - **Full pipelining** and inline (telnet-style) commands.
+- **Secure by default** — binds loopback only, protected mode, `AUTH`
+  (`--requirepass`), and optional TLS via rustls.
 
 ## Quick start
 
 ```sh
-cargo run --release                  # listens on 0.0.0.0:6399
+cargo run --release                  # listens on 127.0.0.1:6399
 redis-cli -p 6399 ping               # PONG
 ```
 
@@ -71,17 +73,34 @@ docker run -d --name velox -p 6399:6399 -v velox-data:/data velox
 Options:
 
 ```
-velox [port] [--dir <path>] [--appendonly] [--threads <n>]
+velox [port] [--bind <addr>] [--dir <path>] [--appendonly] [--threads <n>]
+      [--maxmemory <size>] [--maxmemory-policy <policy>]
+      [--requirepass <password>] [--protected-mode yes|no]
+      [--tls-cert <pem>] [--tls-key <pem>]
 ```
 
 | Flag           | Default | Meaning                                   |
 | -------------- | ------- | ----------------------------------------- |
 | `port`         | `6399`  | TCP port to listen on                     |
+| `--bind`       | `127.0.0.1` | Listen address; exposing is opt-in    |
 | `--dir`        | `.`     | Directory for `velox.rdb` / `velox.aof`   |
 | `--appendonly` | off     | Log every write; replay it on startup     |
 | `--threads`    | cores   | Worker threads for the runtime            |
 | `--maxmemory`  | 0 (off) | Memory limit, e.g. `512mb`, `4gb`         |
 | `--maxmemory-policy` | noeviction | `allkeys-lru`, `volatile-ttl`, …    |
+| `--requirepass` | none   | Require `AUTH` before any other command   |
+| `--protected-mode` | yes  | Refuse non-loopback bind without password |
+| `--tls-cert` / `--tls-key` | none | Serve TLS instead of plaintext (PEM) |
+
+## Security
+
+Velox ships with modern defaults: it listens on loopback only, and
+**protected mode** refuses to start on a public address without a password —
+exposure is a decision, never an accident. `AUTH` uses Redis's own
+`NOAUTH`/`WRONGPASS` replies (including the ACL-style
+`AUTH default <password>` form) so existing client libraries work unchanged,
+and password comparison is constant-time. With `--tls-cert`/`--tls-key` the
+port serves TLS (rustls) instead of plaintext.
 
 ## Testing
 
