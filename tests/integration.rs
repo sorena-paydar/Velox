@@ -614,6 +614,66 @@ async fn transactions_are_atomic_under_concurrency() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn auth_gates_every_command() {
+    let cfg = Config {
+        dir: temp_dir("auth"),
+        requirepass: Some("s3cret".into()),
+        ..Config::default()
+    };
+    let addr = boot(cfg).await;
+    let mut c = Client::connect(addr).await;
+
+    // Everything but AUTH/QUIT is refused before authentication — including
+    // reads, PING, and transaction control.
+    for probe in [vec!["GET", "k"], vec!["PING"], vec!["MULTI"], vec!["INFO"]] {
+        match c.cmd(&probe).await {
+            Resp::Err(e) => assert!(e.starts_with("NOAUTH"), "{probe:?}: {e}"),
+            other => panic!("{probe:?} pre-auth must fail, got {other:?}"),
+        }
+    }
+
+    // A wrong password is refused and does not authenticate.
+    match c.cmd(&["AUTH", "wrong"]).await {
+        Resp::Err(e) => assert!(e.starts_with("WRONGPASS"), "{e}"),
+        other => panic!("expected WRONGPASS, got {other:?}"),
+    }
+    assert!(matches!(c.cmd(&["GET", "k"]).await, Resp::Err(_)));
+
+    // The right password unlocks the connection.
+    assert_eq!(c.cmd(&["AUTH", "s3cret"]).await, Resp::Simple("OK".into()));
+    assert_eq!(c.cmd(&["SET", "k", "v"]).await, Resp::Simple("OK".into()));
+    assert_eq!(c.cmd(&["GET", "k"]).await, Resp::bulk("v"));
+
+    // The two-argument ACL-style form works for the default user only.
+    let mut c2 = Client::connect(addr).await;
+    assert_eq!(
+        c2.cmd(&["AUTH", "default", "s3cret"]).await,
+        Resp::Simple("OK".into())
+    );
+    let mut c3 = Client::connect(addr).await;
+    match c3.cmd(&["AUTH", "alice", "s3cret"]).await {
+        Resp::Err(e) => assert!(e.starts_with("WRONGPASS"), "{e}"),
+        other => panic!("unknown user must fail, got {other:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_without_password_configured_is_an_error() {
+    let cfg = Config {
+        dir: temp_dir("noauth"),
+        ..Config::default()
+    };
+    let addr = boot(cfg).await;
+    let mut c = Client::connect(addr).await;
+    match c.cmd(&["AUTH", "anything"]).await {
+        Resp::Err(e) => assert!(e.contains("no password is set"), "{e}"),
+        other => panic!("expected error, got {other:?}"),
+    }
+    // And the connection keeps working normally.
+    assert_eq!(c.cmd(&["PING"]).await, Resp::Simple("PONG".into()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn maxmemory_noeviction_refuses_writes() {
     // The server runs in-process, so this buffer counts against the global
     // allocator and guarantees usage is over the 1 MB limit regardless of

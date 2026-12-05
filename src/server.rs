@@ -84,11 +84,17 @@ impl Server {
     }
 
     pub async fn run(self: Arc<Self>) -> std::io::Result<()> {
-        let listener = TcpListener::bind(("0.0.0.0", self.cfg.port)).await?;
+        let listener = TcpListener::bind((self.cfg.bind.as_str(), self.cfg.port)).await?;
         println!(
-            "[velox] listening on 0.0.0.0:{} ({} worker threads)",
+            "[velox] listening on {}:{} ({} worker threads, auth {})",
+            self.cfg.bind,
             self.cfg.port,
-            tokio::runtime::Handle::current().metrics().num_workers()
+            tokio::runtime::Handle::current().metrics().num_workers(),
+            if self.cfg.requirepass.is_some() {
+                "required"
+            } else {
+                "off"
+            }
         );
         self.serve(listener).await
     }
@@ -233,6 +239,8 @@ async fn handle_connection(server: Arc<Server>, mut socket: TcpStream) -> std::i
     // MULTI/EXEC state: the queued commands plus a dirty flag set when a
     // command failed validation at queue time (EXEC must then abort).
     let mut txn: Option<(Vec<Vec<Vec<u8>>>, bool)> = None;
+    // With no password configured every connection starts authenticated.
+    let mut authed = server.cfg.requirepass.is_none();
     let mut read_chunk = [0u8; 16 * 1024];
 
     loop {
@@ -256,7 +264,11 @@ async fn handle_connection(server: Arc<Server>, mut socket: TcpStream) -> std::i
                         socket.write_all(&out_buf).await?;
                         return Ok(());
                     }
-                    let reply = if args[0].eq_ignore_ascii_case(b"MULTI") {
+                    let reply = if args[0].eq_ignore_ascii_case(b"AUTH") {
+                        auth(&server.cfg.requirepass, &args, &mut authed)
+                    } else if !authed {
+                        Reply::err("NOAUTH Authentication required.")
+                    } else if args[0].eq_ignore_ascii_case(b"MULTI") {
                         if txn.is_some() {
                             Reply::err("ERR MULTI calls can not be nested")
                         } else {
@@ -310,5 +322,60 @@ async fn handle_connection(server: Arc<Server>, mut socket: TcpStream) -> std::i
             socket.write_all(&out_buf).await?;
             out_buf.clear();
         }
+    }
+}
+
+/// AUTH <password> or AUTH <username> <password> (the only user is
+/// "default", as in Redis without ACLs). The reply strings match Redis so
+/// client libraries recognize them.
+fn auth(requirepass: &Option<String>, args: &[Vec<u8>], authed: &mut bool) -> Reply {
+    const WRONGPASS: &str = "WRONGPASS invalid username-password pair or user is disabled.";
+    let pass = match args.len() {
+        2 => &args[1],
+        3 => {
+            if !args[1].eq_ignore_ascii_case(b"default") {
+                return Reply::err(WRONGPASS);
+            }
+            &args[2]
+        }
+        _ => return Reply::wrong_args("AUTH"),
+    };
+    match requirepass {
+        None => Reply::err(
+            "ERR Client sent AUTH, but no password is set. \
+             Did you mean AUTH <username> <password>?",
+        ),
+        Some(expected) if ct_eq(pass, expected.as_bytes()) => {
+            *authed = true;
+            Reply::OK
+        }
+        Some(_) => {
+            *authed = false;
+            Reply::err(WRONGPASS)
+        }
+    }
+}
+
+/// Constant-time byte comparison: the time taken must not reveal how many
+/// leading characters of a guessed password were right. (Length is treated
+/// as public, as everywhere.)
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ct_eq;
+
+    #[test]
+    fn constant_time_eq() {
+        assert!(ct_eq(b"", b""));
+        assert!(ct_eq(b"sesame", b"sesame"));
+        assert!(!ct_eq(b"sesame", b"sesamE"));
+        assert!(!ct_eq(b"sesame", b"sesame "));
+        assert!(!ct_eq(b"sesame", b""));
     }
 }
