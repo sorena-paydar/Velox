@@ -9,6 +9,10 @@
 pub const MAX_ARGC: usize = 64 * 1024;
 pub const MAX_BULK: usize = 512 * 1024 * 1024;
 pub const MAX_INLINE: usize = 64 * 1024;
+/// Cap on a connection's accumulated input buffer (Redis: 1 GB query buffer).
+/// Without it, one connection claiming huge bulks could out-allocate
+/// `maxmemory` before any command ever executes.
+pub const MAX_QUERY_BUF: usize = 1 << 30;
 
 #[derive(Debug)]
 pub struct ProtoError(pub String);
@@ -38,10 +42,9 @@ fn find_crlf(buf: &[u8], from: usize) -> Option<usize> {
 }
 
 fn parse_int(line: &[u8]) -> Result<i64, ProtoError> {
-    std::str::from_utf8(line)
-        .ok()
-        .and_then(|s| s.parse::<i64>().ok())
-        .ok_or_else(|| ProtoError("Protocol error: invalid integer".into()))
+    // string2ll strictness for protocol integers too: Redis refuses `*+2`
+    // and `$0005` headers as protocol errors.
+    parse_i64(line).ok_or_else(|| ProtoError("Protocol error: invalid integer".into()))
 }
 
 fn parse_multibulk(buf: &[u8]) -> Result<Option<(Args, usize)>, ProtoError> {
@@ -101,6 +104,9 @@ fn parse_inline(buf: &[u8]) -> Result<Option<(Args, usize)>, ProtoError> {
         }
         return Ok(None);
     };
+    if eol > MAX_INLINE {
+        return Err(ProtoError("Protocol error: too big inline request".into()));
+    }
     let args: Args = buf[..eol]
         .split(|&b| b == b' ' || b == b'\t')
         .filter(|s| !s.is_empty())

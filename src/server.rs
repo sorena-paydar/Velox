@@ -269,6 +269,12 @@ where
             return Ok(()); // client closed
         }
         in_buf.extend_from_slice(&read_chunk[..n]);
+        if in_buf.len() > crate::resp::MAX_QUERY_BUF {
+            let mut err = Vec::new();
+            Reply::err("ERR Protocol error: query buffer too large").encode(&mut err);
+            socket.write_all(&err).await?;
+            return Ok(()); // close: the stream cannot be resynchronized
+        }
 
         // Drain every complete pipelined command before writing replies.
         let mut consumed = 0usize;

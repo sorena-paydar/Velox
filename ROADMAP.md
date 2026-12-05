@@ -16,7 +16,10 @@ most reasons to say "no".
 - [x] Differential testing: randomized command sequences fired at Velox and
       real Redis side by side, every reply diffed, running in CI
       (found 4 real divergences on day one; see tests/differential.rs)
-- [ ] RESP parser fuzzing (cargo-fuzz); crash-recovery tests (kill -9 mid-AOF)
+- [x] RESP parser fuzzing (seeded + reproducible, runs inside `cargo test` on
+      every CI push) and protocol hardening: 1 GB query-buffer cap, strict
+      (string2ll) protocol integers, inline length enforced
+- [ ] Crash-recovery tests (kill -9 mid-AOF)
 - [ ] `SLOWLOG`, richer `INFO`, Prometheus metrics endpoint
 
 ## Phase 2 — drop-in compatibility
