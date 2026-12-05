@@ -11,6 +11,7 @@ pub mod persist;
 pub mod resp;
 pub mod server;
 pub mod store;
+pub mod tls;
 
 /// Every heap byte in the process is counted (Redis-zmalloc style), which is
 /// what `maxmemory` and INFO's used_memory are measured against.

@@ -735,3 +735,71 @@ async fn maxmemory_lru_evicts_instead_of_failing() {
         other => panic!("INFO failed: {other:?}"),
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tls_connections_speak_resp() {
+    use tokio_rustls::rustls::pki_types::ServerName;
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+
+    velox::tls::install_provider();
+
+    // A fresh self-signed certificate for "localhost".
+    let dir = temp_dir("tls");
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.cert.pem()).unwrap();
+    std::fs::write(&key_path, cert.key_pair.serialize_pem()).unwrap();
+
+    let cfg = Config {
+        dir,
+        tls_cert: Some(cert_path),
+        tls_key: Some(key_path),
+        ..Config::default()
+    };
+    let addr = boot(cfg).await;
+
+    // A client that trusts exactly that certificate.
+    let mut roots = RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let client_cfg = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_cfg));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls = connector
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+
+    // SET + GET over the encrypted stream, verified byte-for-byte.
+    tls.write_all(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$5\r\nhello\r\n*2\r\n$3\r\nGET\r\n$1\r\nk\r\n")
+        .await
+        .unwrap();
+    let expected = b"+OK\r\n$5\r\nhello\r\n";
+    let mut got = Vec::new();
+    while got.len() < expected.len() {
+        let mut chunk = [0u8; 256];
+        let n = tls.read(&mut chunk).await.unwrap();
+        assert!(n > 0, "server closed TLS connection early");
+        got.extend_from_slice(&chunk[..n]);
+    }
+    assert_eq!(got, expected);
+
+    // And a plaintext client on the same port must NOT get a RESP reply:
+    // the handshake fails and the connection dies.
+    let mut plain = TcpStream::connect(addr).await.unwrap();
+    plain.write_all(b"*1\r\n$4\r\nPING\r\n").await.unwrap();
+    let mut chunk = [0u8; 256];
+    match plain.read(&mut chunk).await {
+        Ok(0) | Err(_) => {} // closed or reset — both fine
+        Ok(n) => {
+            let reply = &chunk[..n];
+            assert!(
+                !reply.starts_with(b"+PONG"),
+                "plaintext must not work on a TLS port, got {:?}",
+                String::from_utf8_lossy(reply)
+            );
+        }
+    }
+}

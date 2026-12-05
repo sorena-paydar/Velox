@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::time::Instant;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 /// Live connection count, reported by INFO.
 pub static CONNECTED_CLIENTS: AtomicUsize = AtomicUsize::new(0);
@@ -86,12 +86,17 @@ impl Server {
     pub async fn run(self: Arc<Self>) -> std::io::Result<()> {
         let listener = TcpListener::bind((self.cfg.bind.as_str(), self.cfg.port)).await?;
         println!(
-            "[velox] listening on {}:{} ({} worker threads, auth {})",
+            "[velox] listening on {}:{} ({} worker threads, auth {}, tls {})",
             self.cfg.bind,
             self.cfg.port,
             tokio::runtime::Handle::current().metrics().num_workers(),
             if self.cfg.requirepass.is_some() {
                 "required"
+            } else {
+                "off"
+            },
+            if self.cfg.tls_cert.is_some() {
+                "on"
             } else {
                 "off"
             }
@@ -101,11 +106,24 @@ impl Server {
 
     /// Accept loop over an already-bound listener (lets tests use port 0).
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+        let tls = match (&self.cfg.tls_cert, &self.cfg.tls_key) {
+            (Some(cert), Some(key)) => Some(crate::tls::acceptor(cert, key)?),
+            _ => None,
+        };
         loop {
             let (socket, _) = listener.accept().await?;
+            socket.set_nodelay(true).ok();
             let server = Arc::clone(&self);
+            let tls = tls.clone();
             tokio::spawn(async move {
-                if let Err(e) = handle_connection(server, socket).await {
+                let result = match tls {
+                    Some(acceptor) => match acceptor.accept(socket).await {
+                        Ok(stream) => handle_connection(server, stream).await,
+                        Err(e) => Err(e), // failed handshake
+                    },
+                    None => handle_connection(server, socket).await,
+                };
+                if let Err(e) = result {
                     // Normal disconnects surface as UnexpectedEof/BrokenPipe;
                     // only log the unusual ones.
                     if e.kind() != std::io::ErrorKind::UnexpectedEof
@@ -231,9 +249,11 @@ impl Server {
     }
 }
 
-async fn handle_connection(server: Arc<Server>, mut socket: TcpStream) -> std::io::Result<()> {
+async fn handle_connection<S>(server: Arc<Server>, mut socket: S) -> std::io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let _conn_guard = ConnGuard::new();
-    socket.set_nodelay(true).ok();
     let mut in_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
     let mut out_buf: Vec<u8> = Vec::with_capacity(16 * 1024);
     // MULTI/EXEC state: the queued commands plus a dirty flag set when a
