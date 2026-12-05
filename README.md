@@ -107,6 +107,12 @@ port serves TLS (rustls) instead of plaintext.
 ```sh
 cargo test        # unit tests + end-to-end RESP tests over real sockets
 cargo clippy      # zero warnings policy
+
+# Differential testing against a real Redis (CI runs this on every push):
+# seeded random command sequences hit Velox and Redis side by side and every
+# reply is diffed — any divergence reports the seed for exact reproduction.
+docker run -d -p 127.0.0.1:16379:6379 redis:7
+VELOX_DIFF_REDIS=127.0.0.1:16379 cargo test --test differential
 ```
 
 The integration suite boots real servers on ephemeral ports and covers every

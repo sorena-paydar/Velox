@@ -1,132 +1,15 @@
 //! End-to-end tests: a real server on a real TCP socket, speaking RESP2.
 
-use std::path::PathBuf;
+mod common;
+
+use common::{boot, temp_dir, Client, Resp};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use velox::config::{Config, EvictionPolicy};
-use velox::server::Server;
-
-/// Minimal RESP2 value for assertions.
-#[derive(Debug, Clone, PartialEq)]
-enum Resp {
-    Simple(String),
-    Err(String),
-    Int(i64),
-    Bulk(Vec<u8>),
-    Nil,
-    Array(Vec<Resp>),
-    NilArray,
-}
-
-impl Resp {
-    fn bulk(s: &str) -> Resp {
-        Resp::Bulk(s.as_bytes().to_vec())
-    }
-}
-
-struct Client {
-    socket: TcpStream,
-    buf: Vec<u8>,
-}
-
-impl Client {
-    async fn connect(addr: std::net::SocketAddr) -> Client {
-        Client {
-            socket: TcpStream::connect(addr).await.unwrap(),
-            buf: Vec::new(),
-        }
-    }
-
-    async fn cmd(&mut self, parts: &[&str]) -> Resp {
-        let mut wire = format!("*{}\r\n", parts.len()).into_bytes();
-        for p in parts {
-            wire.extend_from_slice(format!("${}\r\n", p.len()).as_bytes());
-            wire.extend_from_slice(p.as_bytes());
-            wire.extend_from_slice(b"\r\n");
-        }
-        self.socket.write_all(&wire).await.unwrap();
-        self.read_reply().await
-    }
-
-    async fn read_reply(&mut self) -> Resp {
-        loop {
-            if let Some((resp, used)) = try_parse(&self.buf) {
-                self.buf.drain(..used);
-                return resp;
-            }
-            let mut chunk = [0u8; 4096];
-            let n = self.socket.read(&mut chunk).await.unwrap();
-            assert!(n > 0, "server closed connection while a reply was pending");
-            self.buf.extend_from_slice(&chunk[..n]);
-        }
-    }
-}
-
-fn try_parse(buf: &[u8]) -> Option<(Resp, usize)> {
-    let eol = buf.windows(2).position(|w| w == b"\r\n")?;
-    let line = &buf[1..eol];
-    let after = eol + 2;
-    match buf[0] {
-        b'+' => Some((Resp::Simple(String::from_utf8_lossy(line).into()), after)),
-        b'-' => Some((Resp::Err(String::from_utf8_lossy(line).into()), after)),
-        b':' => Some((
-            Resp::Int(std::str::from_utf8(line).ok()?.parse().ok()?),
-            after,
-        )),
-        b'$' => {
-            let len: i64 = std::str::from_utf8(line).ok()?.parse().ok()?;
-            if len < 0 {
-                return Some((Resp::Nil, after));
-            }
-            let len = len as usize;
-            if buf.len() < after + len + 2 {
-                return None;
-            }
-            Some((
-                Resp::Bulk(buf[after..after + len].to_vec()),
-                after + len + 2,
-            ))
-        }
-        b'*' => {
-            let n: i64 = std::str::from_utf8(line).ok()?.parse().ok()?;
-            if n < 0 {
-                return Some((Resp::NilArray, after));
-            }
-            let mut items = Vec::with_capacity(n as usize);
-            let mut pos = after;
-            for _ in 0..n {
-                let (item, used) = try_parse(&buf[pos..])?;
-                items.push(item);
-                pos += used;
-            }
-            Some((Resp::Array(items), pos))
-        }
-        _ => panic!("unexpected reply byte: {}", buf[0] as char),
-    }
-}
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("velox-test-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
-
-/// Boot a server on an ephemeral port; returns its address.
-async fn boot(cfg: Config) -> std::net::SocketAddr {
-    let server = Arc::new(Server::bootstrap(cfg).unwrap());
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(server.serve(listener));
-    addr
-}
 
 async fn boot_default(tag: &str) -> std::net::SocketAddr {
-    boot(Config {
-        dir: temp_dir(tag),
-        ..Config::default()
-    })
-    .await
+    common::boot_default(tag).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

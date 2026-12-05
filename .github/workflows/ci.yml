@@ -11,6 +11,17 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    services:
+      # Real Redis for the differential tester (tests/differential.rs):
+      # randomized command sequences hit Velox and Redis side by side and
+      # every reply is diffed.
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+    env:
+      VELOX_DIFF_REDIS: 127.0.0.1:6379
+      VELOX_DIFF_OPS: "100000"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -13,8 +13,9 @@ most reasons to say "no".
 - [x] `AUTH` (`requirepass`), TLS via rustls, bind 127.0.0.1 by default,
       protected mode (public bind without a password refuses to start)
 - [ ] AOF rewrite (`BGREWRITEAOF` + auto-trigger on growth)
-- [ ] Differential testing: randomized command sequences fired at Velox and
+- [x] Differential testing: randomized command sequences fired at Velox and
       real Redis side by side, every reply diffed, running in CI
+      (found 4 real divergences on day one; see tests/differential.rs)
 - [ ] RESP parser fuzzing (cargo-fuzz); crash-recovery tests (kill -9 mid-AOF)
 - [ ] `SLOWLOG`, richer `INFO`, Prometheus metrics endpoint
 
