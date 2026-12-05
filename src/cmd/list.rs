@@ -83,18 +83,14 @@ pub fn pop(ctx: &mut Ctx, args: &Args) -> Reply {
                 .pop()
                 .map(|v| Reply::Bulk(v.into_vec()))
                 .unwrap_or(Reply::Nil),
-            Some(_) => {
-                if popped.is_empty() {
-                    Reply::NilArray
-                } else {
-                    Reply::Array(
-                        popped
-                            .into_iter()
-                            .map(|v| Reply::Bulk(v.into_vec()))
-                            .collect(),
-                    )
-                }
-            }
+            // With a count, an existing key always answers an array — a
+            // "LPOP key 0" is an empty array, not nil (nil means no key).
+            Some(_) => Reply::Array(
+                popped
+                    .into_iter()
+                    .map(|v| Reply::Bulk(v.into_vec()))
+                    .collect(),
+            ),
         }
     })
 }

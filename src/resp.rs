@@ -240,8 +240,22 @@ pub fn parse_f64(bytes: &[u8]) -> Option<f64> {
     }
 }
 
+/// Redis-strict integer parsing (string2ll): no whitespace, no leading '+',
+/// no leading zeros ("0" itself is the only string that may start with one).
+/// Both command arguments and stored values go through the same rules, as in
+/// Redis — "0100000" is NOT an integer to INCR, even though it looks like one.
 pub fn parse_i64(bytes: &[u8]) -> Option<i64> {
-    std::str::from_utf8(bytes).ok()?.trim().parse().ok()
+    let digits = match bytes {
+        [b'0'] => return Some(0),
+        [b'-', rest @ ..] => rest,
+        rest => rest,
+    };
+    match digits {
+        [b'1'..=b'9', rest @ ..] if rest.iter().all(u8::is_ascii_digit) => {
+            std::str::from_utf8(bytes).ok()?.parse().ok()
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

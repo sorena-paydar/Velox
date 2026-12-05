@@ -244,9 +244,11 @@ pub fn smove(ctx: &mut Ctx, args: &Args) -> Reply {
 fn smove_core(src: &mut Shard, dst: Option<&mut Shard>, args: &Args, now: u64) -> Reply {
     let (src_key, dst_key, member) = (&args[1], &args[2], &args[3]);
 
-    // Validate both endpoints' types before mutating anything.
+    // Redis order: a missing source answers 0 before any look at the
+    // destination (even one of the wrong type); only then are both
+    // endpoints' types validated.
     let has_member = match src.get(src_key, now) {
-        None => false,
+        None => return Reply::Int(0),
         Some(e) => match &e.val {
             Value::Set(s) => s.contains(member.as_slice()),
             _ => return Reply::wrong_type(),

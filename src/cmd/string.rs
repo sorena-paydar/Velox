@@ -219,10 +219,25 @@ pub fn getrange(ctx: &mut Ctx, args: &Args) -> Reply {
     read_key(ctx, &args[1], |shard, now| match shard.get(&args[1], now) {
         None => Reply::Bulk(vec![]),
         Some(e) => match as_str(e) {
-            Ok(s) => match clamp_range(start, end, s.len()) {
-                Some((a, b)) => Reply::Bulk(s[a..=b].to_vec()),
-                None => Reply::Bulk(vec![]),
-            },
+            Ok(s) => {
+                // Two negative offsets in the wrong order are empty before
+                // any clamping ("-17 -19" is never a range)…
+                if start < 0 && end < 0 && start > end {
+                    return Reply::Bulk(vec![]);
+                }
+                // …but an underflowing negative end clamps to 0 (so
+                // "-100 -100" on a short string yields its first byte) —
+                // unlike LRANGE/ZRANGE, where start > end is simply empty.
+                let end = if end < 0 {
+                    (s.len() as i64 + end).max(0)
+                } else {
+                    end
+                };
+                match clamp_range(start, end, s.len()) {
+                    Some((a, b)) => Reply::Bulk(s[a..=b].to_vec()),
+                    None => Reply::Bulk(vec![]),
+                }
+            }
             Err(r) => r,
         },
     })
